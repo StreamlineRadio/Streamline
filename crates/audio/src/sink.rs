@@ -1,12 +1,13 @@
 //! The output sinks: each plays the engine's out on an output device. The render thread pushes every
-//! block it delivers into the ring of the open device, at the sink's own volume, and the device
+//! block it delivers into the ring of the open device, at the sink's own gain, and the device
 //! callback copies it out (see `device`). The device that is the engine's clock gets the blocks as
 //! they are, and only while the engine follows it. The others go through a resampler that keeps them
-//! in step (see `follow`). `Engine::output_sink` hands out the control side.
+//! in step (see `follow`). `Engine::output_sinks` hands out the control side.
 
-use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use std::{mem, slice, thread};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use streamline_core::settings::AudioHost;
@@ -15,15 +16,20 @@ use crate::backend::Backend;
 use crate::clock::{ClockState, EnginePace};
 use crate::collector::RetireQueue;
 use crate::device::{
-    DeviceError, DeviceOutput, DeviceWriter, FoundOutput, HostFallback, find_output,
+    ClosingOutput, DeviceError, DeviceOutput, DeviceWriter, FoundOutput, HostFallback,
+    PreparedOutput, find_output,
 };
 use crate::follow::OutputFollower;
+use crate::graph::Node;
+use crate::limiter::{LOOKAHEAD_FRAMES, Limiter};
 use crate::parameter::{Parameter, ParameterHandle, parameter};
 use crate::xruns::XrunCounters;
-use crate::{Block, SILENCE};
+use crate::{BLOCK_FRAMES, Block, SILENCE};
 
 /// Writers waiting for the render thread.
 const PENDING_WRITERS: usize = 2;
+/// How long a device that opens waits for the engine to pick up the last change.
+const ENGINE_LIMIT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SinkError {
@@ -33,6 +39,8 @@ pub enum SinkError {
     EngineStopped,
     #[error("the engine has not picked up the last device change yet")]
     EngineBehind,
+    #[error("the engine plays on as many devices as it can")]
+    TooManyDevices,
 }
 
 /// The ring of the open device, and the clock that says when to feed it.
@@ -60,11 +68,12 @@ impl SinkWriter {
         }
     }
 
-    /// Plays a block, if the device is ready for it. True when sound was thrown away.
+    /// Plays a block that is `late_frames` late already, if the device is ready for it. True when
+    /// sound was thrown away.
     ///
     /// The clock device gets nothing while the timer stands in for it: that gets the engine ahead of
     /// it, and the blocks would only pile up as latency.
-    fn push(&mut self, block: &Block) -> bool {
+    fn push(&mut self, block: &Block, late_frames: usize) -> bool {
         let is_the_clock = self
             .clock
             .follows_device_attached_after(self.installed_generation);
@@ -79,8 +88,9 @@ impl SinkWriter {
             self.clock.set_following(false);
             return false;
         };
-        self.clock
-            .set_queued_frames(self.writer.queued_frames() + self.follower.held_frames());
+        self.clock.set_queued_frames(
+            self.writer.queued_frames() + self.follower.held_frames() + late_frames,
+        );
         self.clock.set_following(is_follower);
         dropped
     }
@@ -115,80 +125,75 @@ pub(crate) struct SinkFeed {
     retired: RetireQueue,
     current: Option<Box<SinkWriter>>,
     counters: Arc<SinkCounters>,
-    volume: Parameter,
-    /// The block at the sink's volume, kept here so `push` never allocates.
+    gain: Parameter,
+    /// The block at the sink's gain, kept here so `push` never allocates.
     scaled: Block,
+    clip_guard: ClipGuard,
 }
 
 /// The control side of the swap: sends writers.
 pub(crate) struct SinkControl {
     writers: Producer<Option<Box<SinkWriter>>>,
     counters: Arc<SinkCounters>,
-    volume: OutputVolume,
+    gain: ParameterHandle,
 }
 
-/// The volume of what the device plays, as linear gain from 0.0 to 1.0. Setting it never waits for
-/// a device that opens, and the device gets it within 10 ms. A clone sets the same volume. The
-/// encoders don't get it.
-#[derive(Clone)]
-pub struct OutputVolume {
-    played: ParameterHandle,
-    /// Held for no longer than it takes to set `played`. The render thread never locks it.
-    chosen: Arc<Mutex<ChosenVolume>>,
+/// Keeps a device from clipping while what plays on it is louder than the engine's out. Until the
+/// first time that it is, the sound passes as it is, without the delay of a limiter. After that it
+/// goes through the limiter until another device opens, since going back would be a jump of 2 ms.
+struct ClipGuard {
+    limiter: Limiter,
+    is_limiting: bool,
+    /// The last block that passed as it is.
+    passed: Block,
+    limited: Block,
 }
 
-struct ChosenVolume {
-    volume: f32,
-    is_silenced: bool,
-}
+impl ClipGuard {
+    /// How long the sound takes to move over to the limiter. Short enough that it doesn't get louder
+    /// than full scale meanwhile, as the gain takes 10 ms to go up.
+    const HANDOVER_FRAMES: usize = BLOCK_FRAMES / 2;
 
-impl OutputVolume {
-    fn new(played: ParameterHandle) -> Self {
-        let chosen = ChosenVolume {
-            volume: played.target(),
-            is_silenced: false,
-        };
-        OutputVolume {
-            played,
-            chosen: Arc::new(Mutex::new(chosen)),
+    fn new() -> Self {
+        Self {
+            limiter: Limiter::new(),
+            is_limiting: false,
+            passed: SILENCE,
+            limited: SILENCE,
         }
     }
 
-    /// Anything outside 0.0 to 1.0 is clamped.
-    pub fn set(&self, volume: f32) {
-        if !volume.is_nan() {
-            let mut chosen = self.lock();
-            chosen.volume = volume.clamp(0.0, 1.0);
-            self.play(&chosen);
-        }
-    }
-
-    /// The volume set last, also while it is silenced.
-    pub fn get(&self) -> f32 {
-        self.lock().volume
-    }
-
-    /// Silences the device and nothing else. After that it plays at the volume set last.
-    pub fn silence(&self, is_silenced: bool) {
-        let mut chosen = self.lock();
-        chosen.is_silenced = is_silenced;
-        self.play(&chosen);
-    }
-
-    pub fn is_silenced(&self) -> bool {
-        self.lock().is_silenced
-    }
-
-    fn play(&self, chosen: &ChosenVolume) {
-        self.played.set(if chosen.is_silenced {
-            0.0
+    /// `is_louder` is whether this block has a gain over 1.0 anywhere.
+    fn guard(&mut self, block: &mut Block, is_louder: bool) {
+        if self.is_limiting {
+            self.limiter
+                .process(slice::from_ref(block), &mut self.limited);
+            *block = self.limited;
+        } else if is_louder {
+            self.is_limiting = true;
+            // The limiter is behind by its lookahead, which is in the block before this one.
+            self.limiter
+                .process(slice::from_ref(&self.passed), &mut self.limited);
+            self.limiter
+                .process(slice::from_ref(block), &mut self.limited);
+            for (channel, limited_channel) in block.iter_mut().zip(&self.limited) {
+                let samples = channel.iter_mut().zip(limited_channel);
+                for (frame, (sample, limited)) in samples.enumerate() {
+                    let part = (frame as f32 / Self::HANDOVER_FRAMES as f32).min(1.0);
+                    *sample = *sample * (1.0 - part) + limited * part;
+                }
+            }
         } else {
-            chosen.volume
-        });
+            self.passed = *block;
+        }
     }
 
-    fn lock(&self) -> MutexGuard<'_, ChosenVolume> {
-        self.chosen.lock().unwrap_or_else(PoisonError::into_inner)
+    fn late_frames(&self) -> usize {
+        if self.is_limiting {
+            LOOKAHEAD_FRAMES
+        } else {
+            0
+        }
     }
 }
 
@@ -196,20 +201,21 @@ impl OutputVolume {
 pub(crate) fn sink_link(retired: RetireQueue) -> (SinkControl, SinkFeed) {
     let (writers_producer, writers_consumer) = RingBuffer::new(PENDING_WRITERS);
     let counters = Arc::new(SinkCounters::default());
-    let (volume_handle, volume) = parameter(1.0);
+    let (gain_handle, gain) = parameter(1.0);
     (
         SinkControl {
             writers: writers_producer,
             counters: Arc::clone(&counters),
-            volume: OutputVolume::new(volume_handle),
+            gain: gain_handle,
         },
         SinkFeed {
             writers: writers_consumer,
             retired,
             current: None,
             counters,
-            volume,
+            gain,
             scaled: SILENCE,
+            clip_guard: ClipGuard::new(),
         },
     )
 }
@@ -218,18 +224,20 @@ impl SinkFeed {
     /// Plays a block on the open device, if there is one and it attached after its ring was
     /// installed. So a block the engine still owed the device before never reaches the ring of the
     /// next one. A block the ring has no room for is dropped and counted. The clock gets the frames
-    /// the ring holds, for the playhead. The device gets the block at the sink's volume; the encoders
+    /// the ring holds, for the playhead. The device gets the block at the sink's gain; the encoders
     /// never see it.
     pub(crate) fn push(&mut self, block: &Block) {
         self.adopt_pending();
-        let gains = self.volume.next_block();
+        let gains = self.gain.next_block();
         if let Some(sink) = &mut self.current {
             for (scaled_channel, channel) in self.scaled.iter_mut().zip(block) {
                 for ((scaled, sample), gain) in scaled_channel.iter_mut().zip(channel).zip(&gains) {
                     *scaled = sample * gain;
                 }
             }
-            if sink.push(&self.scaled) {
+            let is_louder = gains.iter().any(|gain| *gain > 1.0);
+            self.clip_guard.guard(&mut self.scaled, is_louder);
+            if sink.push(&self.scaled, self.clip_guard.late_frames()) {
                 self.counters.dropped_blocks.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -241,11 +249,14 @@ impl SinkFeed {
         if !self.retired.has_room() {
             return;
         }
-        if let Ok(next) = self.writers.pop()
-            && let Some(previous) = mem::replace(&mut self.current, next)
-        {
-            previous.clock.set_following(false);
-            self.retired.retire(previous);
+        if let Ok(next) = self.writers.pop() {
+            self.clip_guard = ClipGuard::new();
+            // The next device has played nothing yet, so there is nothing to ramp from.
+            self.gain.jump();
+            if let Some(previous) = mem::replace(&mut self.current, next) {
+                previous.clock.set_following(false);
+                self.retired.retire(previous);
+            }
         }
     }
 }
@@ -285,45 +296,97 @@ impl SinkControl {
     }
 }
 
-/// A local output. Opens the output device that plays the engine's out. The device keeps the engine
-/// going when its clock is the chosen one, and follows the engine otherwise. On the null backend it
-/// has no device to open.
+/// The sinks that an engine has left. There are as many as devices can play at a time.
+#[derive(Clone)]
+pub struct OutputSinks {
+    pace: Arc<EnginePace>,
+    xruns: XrunCounters,
+    free: Arc<Mutex<Vec<SinkControl>>>,
+}
+
+impl OutputSinks {
+    pub(crate) fn new(
+        pace: Arc<EnginePace>,
+        xruns: XrunCounters,
+        controls: Vec<SinkControl>,
+    ) -> Self {
+        Self {
+            pace,
+            xruns,
+            free: Arc::new(Mutex::new(controls)),
+        }
+    }
+
+    /// A sink that plays the engine's out on an output device. `backend` is the one the engine's
+    /// clock came from: on the null backend the sink opens no device. `clock` is for this sink alone.
+    /// The device paces the engine when that is the chosen clock, as the state is that the engine
+    /// started with, and keeps up with it otherwise. Fails when all of them are in use. One that is
+    /// dropped makes room for another.
+    pub fn take(&self, backend: Backend, clock: Arc<ClockState>) -> Result<OutputSink, SinkError> {
+        let mut free = self.lock();
+        if free.is_empty() {
+            return Err(SinkError::TooManyDevices);
+        }
+        // The engine may not have picked up yet that the others have stopped. When none is ready, the
+        // first one says why once it opens a device.
+        let ready = free.iter().position(|control| control.ready().is_ok());
+        let control = free.swap_remove(ready.unwrap_or(0));
+        // Not that of the sink that had the control before.
+        control.gain.set(1.0);
+        Ok(OutputSink {
+            device: DeviceOutput::new(backend, Arc::clone(&clock), self.xruns.clone()),
+            clock,
+            control: Some(control),
+            sinks: self.clone(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<SinkControl>> {
+        self.free.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A device that is built and plays silence, for `OutputSink::start`.
+pub struct PreparedSink {
+    output: PreparedOutput,
+    writer: DeviceWriter,
+}
+
+impl PreparedSink {
+    /// Set when the chosen host wasn't available and the device is on another one.
+    pub fn host_fallback(&self) -> Option<HostFallback> {
+        self.output.host_fallback()
+    }
+}
+
+/// Opens the output device that plays the engine's out. The device keeps the engine going when its
+/// clock is the chosen one, and follows the engine otherwise. On the null backend it has no device to
+/// open. Dropping it closes the device.
 pub struct OutputSink {
     device: DeviceOutput,
     clock: Arc<ClockState>,
-    pace: Arc<EnginePace>,
-    /// The engine has it too, and gives it to another sink once this one is gone.
-    control: Arc<Mutex<SinkControl>>,
+    /// It goes back to the others when this is dropped, and is there until then.
+    control: Option<SinkControl>,
+    sinks: OutputSinks,
+}
+
+impl Drop for OutputSink {
+    fn drop(&mut self) {
+        self.close();
+        self.sinks.lock().extend(self.control.take());
+    }
 }
 
 impl OutputSink {
-    pub(crate) fn new(
-        backend: Backend,
-        clock: Arc<ClockState>,
-        pace: Arc<EnginePace>,
-        xruns: XrunCounters,
-        control: Arc<Mutex<SinkControl>>,
-    ) -> Self {
-        let sink = Self {
-            device: DeviceOutput::new(backend, Arc::clone(&clock), xruns),
-            clock,
-            pace,
-            control,
-        };
-        // Not that of the sink that had the control before.
-        sink.volume().set(1.0);
-        sink.volume().silence(false);
-        sink
-    }
-
-    fn control(&self) -> MutexGuard<'_, SinkControl> {
-        self.control.lock().unwrap_or_else(PoisonError::into_inner)
+    fn control(&mut self) -> &mut SinkControl {
+        self.control.as_mut().expect("it is there until the drop")
     }
 
     /// Plays the engine's out on the device with this id, from `list_devices`, or on the
     /// default device of the chosen host for `None`. On the null backend this always fails with
-    /// `DeviceError::NullBackend`: nothing opens, and the engine stays on the timer. See
-    /// `open_found`.
+    /// `DeviceError::NullBackend`: nothing opens, and the engine stays on the timer. The device that
+    /// was open is closed once the new one plays, and keeps playing when this fails. Returns the
+    /// fallback when the chosen host wasn't available and the device is on another one.
     pub fn open(
         &mut self,
         host: AudioHost,
@@ -331,47 +394,78 @@ impl OutputSink {
     ) -> Result<Option<HostFallback>, SinkError> {
         // A sink whose engine stopped never asks the host.
         self.control().ready()?;
-        self.open_found(find_output(self.device.backend(), host, device_id)?)
-    }
-
-    /// Plays the engine's out on a device that `find_output` found. Returns the fallback when the
-    /// chosen host wasn't available and the device is on another one. The device that was open
-    /// before is closed once the new one plays, and the clock moves to the new one. When this
-    /// fails, the device that was open keeps playing. A device the system reported gone is
-    /// closed first: a card that is back can't open while its dead stream holds it (ALSA's
-    /// EBUSY).
-    pub fn open_found(&mut self, found: FoundOutput) -> Result<Option<HostFallback>, SinkError> {
-        self.control().ready()?;
-        if self.clock.is_gone() {
-            self.device.close();
-        }
-        let (prepared, writer) = self.device.prepare(found)?;
+        let found = find_output(self.device.backend(), host, device_id)?;
+        let prepared = self.prepare(found)?;
         let host_fallback = prepared.host_fallback();
-        // The engine gets the ring before the new device attaches: a ring only gets blocks for a
-        // device that attached after it was installed.
-        self.device.close();
-        self.install(writer);
-        self.device.start(prepared);
+        self.start(prepared);
         Ok(host_fallback)
     }
 
+    /// Builds the stream on a device that `find_output` found, for `start`. It waits on the audio host.
+    /// The device that was open keeps playing, also when this fails. One that the system reported gone
+    /// is closed first: a card that is back can't open while its dead stream holds it (ALSA's EBUSY).
+    pub fn prepare(&mut self, found: FoundOutput) -> Result<PreparedSink, SinkError> {
+        self.wait_for_the_engine()?;
+        if self.clock.is_gone() {
+            self.device.close();
+        }
+        let (output, writer) = self.device.prepare(found)?;
+        Ok(PreparedSink { output, writer })
+    }
+
+    /// Plays the engine's out on the prepared device. The one that was open before is closed.
+    pub fn start(&mut self, prepared: PreparedSink) {
+        // The engine gets the ring before the new device attaches: a ring only gets blocks for a
+        // device that attached after it was installed.
+        self.device.close();
+        self.install(prepared.writer);
+        self.device.start(prepared.output);
+    }
+
+    /// The sink can have been released just now. The engine picks that up at its next block.
+    fn wait_for_the_engine(&mut self) -> Result<(), SinkError> {
+        let deadline = Instant::now() + ENGINE_LIMIT;
+        loop {
+            match self.control().ready() {
+                Err(SinkError::EngineBehind) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                ready => return ready,
+            }
+        }
+    }
+
     fn install(&mut self, writer: DeviceWriter) {
-        let writer = SinkWriter::new(writer, &self.clock, &self.pace);
+        let writer = SinkWriter::new(writer, &self.clock, &self.sinks.pace);
         self.control().send(Some(writer));
     }
 
-    /// Closes the device. The engine goes on with the timer as its clock.
+    /// Closes the device. The engine goes on with the timer when it was the clock.
     pub fn close(&mut self) {
         self.device.close();
-        let mut control = self.control();
+        let control = self.control();
         if control.ready().is_ok() {
             control.send(None);
         }
     }
 
-    /// The volume of what the device plays, which every device the sink opens gets.
-    pub fn volume(&self) -> OutputVolume {
-        self.control().volume.clone()
+    /// Stops the sound and makes room for another sink, both at once. Dropping what is left closes the
+    /// device, which waits on the audio host. `None` when no device is open.
+    pub fn release(mut self) -> Option<ClosingOutput> {
+        self.device.release()
+    }
+
+    /// The linear gain of what the device plays, which gets there within 10 ms. A device that starts is
+    /// at it from its first block. Setting it never waits for a device that opens. The encoders don't
+    /// get it. Over 1.0 a limiter keeps the device
+    /// from clipping, which makes it 2 ms later.
+    pub fn gain(&self) -> ParameterHandle {
+        let control = self.control.as_ref().expect("it is there until the drop");
+        control.gain.clone()
+    }
+
+    pub fn clock(&self) -> &Arc<ClockState> {
+        &self.clock
     }
 
     /// The buffer size the host accepted, or `None` when it runs on the host default.
@@ -397,27 +491,39 @@ impl OutputSink {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+impl OutputSink {
+    pub(crate) fn play_on(&mut self, device: cpal::Device) {
+        let prepared = self.prepare(device.into()).unwrap();
+        self.start(prepared);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::thread::{self, JoinHandle};
-    use std::time::{Duration, Instant};
+    use std::thread::JoinHandle;
 
     use super::*;
     use crate::backend::Backend;
     use crate::block_ring::{BlockReader, block_ring};
+    #[cfg(debug_assertions)]
+    use crate::clock::clock_devices;
     use crate::clock::{ClockSource, EngineClock};
     use crate::collector::{retire_queue, uncollected};
     use crate::device::{RING_FRAMES, device_ring};
     use crate::engine::{Clock, Engine, MAX_OUTPUT_SINKS};
     use crate::graph::{Graph, GraphBuilder, Node};
     use crate::levels::level_ring;
+    use crate::limiter::CEILING;
     use crate::master::{MasterHandle, add_master_bus};
     use crate::player::PlayerHandle;
     #[cfg(debug_assertions)]
     use crate::realtime::checked;
     use crate::test_decks::{new_deck, ramp_frame, ramp_song};
-    use crate::test_nodes::filled;
-    use crate::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE};
+    #[cfg(debug_assertions)]
+    use crate::test_device::{self, silent_device};
+    use crate::test_nodes::{CEILING_WITH_ROUNDING, filled, sine_sample};
+    use crate::{CHANNELS, SAMPLE_RATE};
     use streamline_media::DeckEvent;
 
     /// The silence a test device's ring starts with, as the real one's does.
@@ -525,13 +631,15 @@ mod tests {
     }
 
     #[test]
-    fn the_volume_ramps_over_10_ms_and_then_scales_every_block_the_device_gets() {
+    fn the_gain_ramps_over_10_ms_and_then_scales_every_block_the_device_gets() {
         let state = state_on_device();
         let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
+        feed.push(&filled(1.0));
+        take_all(&mut ring);
 
-        control.volume.set(0.5);
+        control.gain.set(0.5);
         for _ in 0..3 {
             feed.push(&filled(1.0));
         }
@@ -552,45 +660,98 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_outside_0_to_1_is_clamped() {
+    fn a_device_plays_from_its_first_frame_at_the_gain_that_was_set_before_it_started() {
         let state = state_on_device();
         let (mut control, mut feed) = sink_link(uncollected());
+        feed.push(&filled(1.0));
+
+        control.gain.set(0.5);
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
+        feed.push(&filled(1.0));
 
-        control.volume.set(3.0);
-        feed.push(&filled(0.5));
-        feed.push(&filled(0.5));
-        control.volume.set(-1.0);
-        for _ in 0..3 {
-            feed.push(&filled(0.5));
-        }
+        assert_eq!(take_all(&mut ring), frames_of(0.5));
+    }
 
-        let heard = take_all(&mut ring);
-        assert!(heard.iter().all(|sample| *sample <= 0.5));
-        assert_eq!(heard[heard.len() - 1], 0.0);
+    /// What a device gets at each of these gains, once the change is over.
+    fn left_channel(ring: &mut Consumer<f32>) -> Vec<f32> {
+        take_all(ring).iter().step_by(CHANNELS).copied().collect()
     }
 
     #[test]
-    fn a_silenced_device_plays_nothing_and_keeps_the_volume_for_later() {
+    fn a_gain_up_to_1_leaves_the_sound_as_it_is() {
         let state = state_on_device();
         let (mut control, mut feed) = sink_link(uncollected());
         let (writer, mut ring) = writer_for(&state, 0);
         control.send(Some(writer));
-        let mut last_sample = || {
-            for _ in 0..3 {
-                feed.push(&filled(1.0));
-            }
-            *take_all(&mut ring).last().unwrap()
-        };
 
-        control.volume.silence(true);
-        assert_eq!(last_sample(), 0.0);
-        control.volume.set(0.5);
-        assert_eq!(last_sample(), 0.0);
-        assert_eq!(control.volume.get(), 0.5);
-        control.volume.silence(false);
-        assert_eq!(last_sample(), 0.5);
+        feed.push(&filled(1.5));
+
+        assert_eq!(take_all(&mut ring), frames_of(1.5));
+        assert_eq!(state.queued_frames(), BLOCK_FRAMES as u64);
+    }
+
+    #[test]
+    fn a_sum_that_is_too_loud_is_limited_without_a_click_or_a_clipped_sample() {
+        const BLOCKS: u64 = 40;
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link(uncollected());
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+        // As loud as the master bus gets.
+        let sine = |frame: u64| CEILING * sine_sample(200.0, frame);
+        let mut heard = Vec::new();
+
+        for block in 0..BLOCKS {
+            if block == 4 {
+                control.gain.set(2.0);
+            }
+            let first_frame = block * BLOCK_FRAMES as u64;
+            let samples: [f32; BLOCK_FRAMES] =
+                std::array::from_fn(|frame| sine(first_frame + frame as u64));
+            feed.push(&[samples; CHANNELS]);
+            assert_eq!(
+                state.queued_frames(),
+                (BLOCK_FRAMES + if block < 4 { 0 } else { LOOKAHEAD_FRAMES }) as u64
+            );
+            heard.extend(left_channel(&mut ring));
+        }
+
+        let loudest = heard
+            .iter()
+            .fold(0.0, |loudest, sample| f32::max(loudest, sample.abs()));
+        assert!(loudest < 1.0, "{loudest}");
+        let settled = &heard[heard.len() / 2..];
+        let loud = settled
+            .iter()
+            .fold(0.0, |loudest, sample| f32::max(loudest, sample.abs()));
+        assert!(loud > 0.85 && loud <= CEILING_WITH_ROUNDING, "{loud}");
+        // At its steepest a sine of 200 Hz takes a step of 0.026, and twice as loud one of 0.052.
+        let widest_step = heard
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(widest_step < 0.06, "a step of {widest_step}");
+    }
+
+    #[test]
+    fn the_limiter_is_off_again_for_the_next_device() {
+        let state = state_on_device();
+        let (mut control, mut feed) = sink_link(uncollected());
+        let (writer, _ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+        control.gain.set(2.0);
+        feed.push(&filled(0.5));
+
+        control.gain.set(1.0);
+        for _ in 0..3 {
+            feed.push(&filled(0.5));
+        }
+        let (writer, mut ring) = writer_for(&state, 0);
+        control.send(Some(writer));
+        feed.push(&filled(0.5));
+
+        assert_eq!(take_all(&mut ring), frames_of(0.5));
     }
 
     #[test]
@@ -724,7 +885,10 @@ mod tests {
 
         for writer in [Some(first), Some(second), None] {
             control.send(writer);
-            checked(&xruns, || feed.push(&filled(0.5)));
+            for gain in [2.0, 1.0] {
+                control.gain.set(gain);
+                checked(&xruns, || feed.push(&filled(0.5)));
+            }
         }
 
         assert_eq!(xruns.realtime_violations(), 0);
@@ -832,9 +996,10 @@ mod tests {
     #[test]
     fn the_engines_out_reaches_the_device_whole_and_in_order() {
         let state = ClockState::manual();
-        let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
+        let (engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine
-            .output_sink(Backend::Device, Arc::clone(&state))
+            .output_sinks()
+            .take(Backend::Device, Arc::clone(&state))
             .unwrap();
         let (writer, ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         sink.install(writer);
@@ -851,9 +1016,10 @@ mod tests {
     #[test]
     fn another_device_takes_over_the_sink_and_the_clock() {
         let state = ClockState::manual();
-        let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
+        let (engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine
-            .output_sink(Backend::Device, Arc::clone(&state))
+            .output_sinks()
+            .take(Backend::Device, Arc::clone(&state))
             .unwrap();
         let (first_writer, first_ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         sink.install(first_writer);
@@ -897,7 +1063,7 @@ mod tests {
         builder.connect(node, bus.input);
         let state = ClockState::manual();
         let playhead = player.playhead(Arc::clone(&state));
-        let (mut engine, _encoder_side) = engine_for(
+        let (engine, _encoder_side) = engine_for(
             builder.compile(bus.output).unwrap(),
             EngineClock::new(Arc::clone(&state)),
         );
@@ -907,7 +1073,8 @@ mod tests {
             "the deck never loaded",
         );
         let mut sink = engine
-            .output_sink(Backend::Device, Arc::clone(&state))
+            .output_sinks()
+            .take(Backend::Device, Arc::clone(&state))
             .unwrap();
         let (writer, mut ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         sink.install(writer);
@@ -946,9 +1113,10 @@ mod tests {
     #[test]
     fn the_null_backend_never_feeds_a_device() {
         let state = ClockState::new();
-        let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
+        let (engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
         let mut sink = engine
-            .output_sink(Backend::Null, Arc::clone(&state))
+            .output_sinks()
+            .take(Backend::Null, Arc::clone(&state))
             .unwrap();
         let (writer, mut ring) = device_ring(RING_FRAMES, 0);
         sink.install(writer);
@@ -969,9 +1137,10 @@ mod tests {
     #[test]
     fn the_null_backend_opens_no_device_and_the_engine_stays_on_the_timer() {
         let state = ClockState::new();
-        let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
+        let (engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
         let mut sink = engine
-            .output_sink(Backend::Null, Arc::clone(&state))
+            .output_sinks()
+            .take(Backend::Null, Arc::clone(&state))
             .unwrap();
 
         // `None` would open the default device on a machine with sound.
@@ -992,10 +1161,11 @@ mod tests {
     #[test]
     fn the_stats_handle_counts_the_blocks_a_ring_with_no_room_dropped() {
         let state = ClockState::manual();
-        let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
+        let (engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let handle = engine.stats_handle();
         let mut sink = engine
-            .output_sink(Backend::Device, Arc::clone(&state))
+            .output_sinks()
+            .take(Backend::Device, Arc::clone(&state))
             .unwrap();
         let (writer, ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         let free_blocks =
@@ -1017,9 +1187,10 @@ mod tests {
     #[test]
     fn a_device_that_stalls_and_calls_back_again_is_fed_again() {
         let state = ClockState::manual();
-        let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
+        let (engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine
-            .output_sink(Backend::Device, Arc::clone(&state))
+            .output_sinks()
+            .take(Backend::Device, Arc::clone(&state))
             .unwrap();
         let (writer, ring) = device_ring(RING_FRAMES, PRIMED_FRAMES);
         sink.install(writer);
@@ -1070,26 +1241,93 @@ mod tests {
     #[test]
     fn there_are_as_many_sinks_as_devices_can_play_and_a_dropped_one_can_be_taken_again() {
         let state = ClockState::new();
-        let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
+        let (engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
 
-        let mut take = || engine.output_sink(Backend::Null, Arc::clone(&state));
-        let mut sinks: Vec<_> = (0..MAX_OUTPUT_SINKS).map(|_| take().unwrap()).collect();
-        assert!(take().is_none());
+        let sinks = engine.output_sinks();
+        let take = || sinks.take(Backend::Null, Arc::clone(&state));
+        let mut taken: Vec<_> = (0..MAX_OUTPUT_SINKS).map(|_| take().unwrap()).collect();
+        assert!(matches!(take(), Err(SinkError::TooManyDevices)));
 
-        let dropped = sinks.pop().unwrap();
-        dropped.volume().set(0.5);
-        dropped.volume().silence(true);
+        let dropped = taken.pop().unwrap();
+        dropped.gain().set(0.5);
         drop(dropped);
-        let volume = take().unwrap().volume();
-        assert_eq!((volume.get(), volume.is_silenced()), (1.0, false));
+
+        assert_eq!(take().unwrap().gain().target(), 1.0);
+    }
+
+    /// The stream of a device ends when its sink goes, and the render thread lets go of its ring.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_sink_that_is_dropped_closes_its_device_and_nothing_else() {
+        let state = ClockState::new();
+        let (engine, mut encoder_side) = counting_engine(Backend::Device.clock(Arc::clone(&state)));
+        let open = |name, clock: Arc<ClockState>| {
+            let mut sink = engine.output_sinks().take(Backend::Device, clock).unwrap();
+            sink.play_on(silent_device(name));
+            sink
+        };
+        let first = open("goes", Arc::clone(&state));
+        let other = open("stays", ClockState::new());
+        wait_until(|| state.source() == ClockSource::Device, "the clock");
+
+        drop(first);
+        wait_until(|| state.source() == ClockSource::Timer, "the timer");
+        let taken = other.clock().frames_consumed();
+        wait_until(
+            || other.clock().frames_consumed() > taken + 10 * BLOCK_FRAMES as u64,
+            "the other device",
+        );
+
+        assert!(!other.clock().is_lost());
+        assert!(encoder_side.pop().is_some());
+        assert_eq!(other.device_id(), Some("custom:stays"));
+        // It can open again at once, for another output.
+        drop(open("goes", ClockState::new()));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_released_sink_stops_at_once_and_its_device_closes_when_the_host_answers() {
+        const NAME: &str = "hangs while it closes";
+        let state = ClockState::new();
+        let (engine, _encoder_side) = counting_engine(Backend::Device.clock(Arc::clone(&state)));
+        let sinks = engine.output_sinks();
+        let mut taken: Vec<_> = (0..MAX_OUTPUT_SINKS)
+            .map(|_| sinks.take(Backend::Device, ClockState::new()).unwrap())
+            .collect();
+        let mut sink = taken.pop().unwrap();
+        let clock = Arc::clone(sink.clock());
+        let can_be_the_clock = || {
+            let devices = clock_devices();
+            devices.iter().any(|open| Arc::ptr_eq(&open.clock, &clock))
+        };
+        sink.play_on(silent_device(NAME));
+        wait_until(|| clock.frames_consumed() > 0, "a callback");
+        assert!(can_be_the_clock());
+        test_device::hang(NAME, true);
+
+        let closing = sink.release().unwrap();
+
+        assert!(!can_be_the_clock());
+        let mut next = sinks.take(Backend::Device, ClockState::new()).unwrap();
+        next.play_on(silent_device("the next one"));
+        let again = next.prepare(silent_device(NAME).into()).err();
+        assert!(matches!(
+            again,
+            Some(SinkError::Device(DeviceError::AlreadyOpen(_)))
+        ));
+        test_device::hang(NAME, false);
+        drop(closing);
+        next.play_on(silent_device(NAME));
     }
 
     #[test]
     fn an_id_that_is_not_a_device_id_fails_and_leaves_the_clock_alone() {
         let state = ClockState::new();
-        let (mut engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
+        let (engine, _encoder_side) = counting_engine(EngineClock::new(Arc::clone(&state)));
         let mut sink = engine
-            .output_sink(Backend::Device, Arc::clone(&state))
+            .output_sinks()
+            .take(Backend::Device, Arc::clone(&state))
             .unwrap();
 
         let error = sink
@@ -1107,9 +1345,10 @@ mod tests {
     #[test]
     fn a_sink_whose_engine_stopped_does_not_open_a_device() {
         let state = ClockState::new();
-        let (mut engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
+        let (engine, _encoder_side) = counting_engine(Backend::Null.clock(Arc::clone(&state)));
         let mut sink = engine
-            .output_sink(Backend::Null, Arc::clone(&state))
+            .output_sinks()
+            .take(Backend::Null, Arc::clone(&state))
             .unwrap();
         drop(engine);
 

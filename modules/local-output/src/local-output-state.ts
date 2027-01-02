@@ -1,15 +1,15 @@
-/** The store interface the host publishes the output in. */
+/** The store interface the host publishes the output of each window in, under the id of the window. */
 export const LOCAL_OUTPUT_INTERFACE = 'streamline:local-output@1';
 
 /** The store interface the host keeps the devices of the audio host in, while they come and go. */
 export const AUDIO_DEVICES_INTERFACE = 'streamline:audio-devices@1';
 
 /**
- * `open`: the device plays and is the engine's clock. `missing`: it stopped playing, or the chosen
- * one didn't open, and the engine runs on the timer. `none`: no device is open and none was asked
- * for.
+ * `opening`: the window is new, and its device opens. `open`: the device plays. `missing`: it stopped
+ * playing, or the chosen one didn't open. `none`: no device is open and none was asked for. A second
+ * window starts that way.
  */
-export type OutputStatus = 'open' | 'missing' | 'none';
+export type OutputStatus = 'opening' | 'open' | 'missing' | 'none';
 
 /** What the window shows of a `streamline:local-output@1` instance. */
 export type LocalOutputState = {
@@ -24,7 +24,7 @@ export type LocalOutputState = {
 export type OutputDevice = { id: string; name: string; isDefault: boolean };
 
 /** Why a pick failed, after the error the host gave. */
-export type PickFailure = 'noEngine' | 'notFound' | 'unsupported' | 'failed' | 'notSaved';
+export type PickFailure = 'noEngine' | 'notFound' | 'unsupported' | 'failed' | 'tooManyDevices';
 
 type Fields = Record<string, unknown>;
 
@@ -32,14 +32,14 @@ const isFields = (value: unknown): value is Fields => typeof value === 'object' 
 
 const text = (value: unknown) => (typeof value === 'string' ? value : null);
 
-const STATUSES: readonly OutputStatus[] = ['open', 'missing', 'none'];
+const STATUSES: readonly OutputStatus[] = ['opening', 'open', 'missing', 'none'];
 
 const PICK_FAILURES: readonly PickFailure[] = [
 	'noEngine',
 	'notFound',
 	'unsupported',
 	'failed',
-	'notSaved'
+	'tooManyDevices'
 ];
 
 /** `undefined` until the host has published the output: the app has no audio engine. */

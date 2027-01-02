@@ -1024,13 +1024,15 @@ impl Studio {
         let (levels, _meters_side) = level_ring(1);
         let engine_clock = Backend::Device.clock(Arc::clone(&clock));
         let choice = engine_clock.choice();
-        let mut engine =
+        let engine =
             Engine::start_without_output_ring(constant_graph(0.0), engine_clock, levels).unwrap();
         let sink = engine
-            .output_sink(Backend::Device, Arc::clone(&clock))
+            .output_sinks()
+            .take(Backend::Device, Arc::clone(&clock))
             .unwrap();
         let follower = engine
-            .output_sink(Backend::Device, ClockState::new())
+            .output_sinks()
+            .take(Backend::Device, ClockState::new())
             .unwrap();
         let input = engine.input();
         Self {
@@ -1126,12 +1128,9 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
     }
 
     for name in ["first", "second", "third", "fourth", "fifth", "sixth"] {
-        studio.sink.open_found(silent_device(name).into()).unwrap();
+        studio.sink.play_on(silent_device(name));
         studio.wait_for_the_device();
-        studio
-            .follower
-            .open_found(silent_device("follower").into())
-            .unwrap();
+        studio.follower.play_on(silent_device("follower"));
         studio
             .input
             .open(microphone("microphone", 2, 44_100).into())
@@ -1174,10 +1173,7 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
         studio.load_and_play(1, &song);
     }
     studio.sink.close();
-    studio
-        .sink
-        .open_found(silent_device("last").into())
-        .unwrap();
+    studio.sink.play_on(silent_device("last"));
     studio.wait_for_the_device();
     drop(studio.engine);
     drop(studio.sink);

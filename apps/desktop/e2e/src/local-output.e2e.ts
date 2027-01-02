@@ -12,6 +12,8 @@ const DEVICES_INTERFACE = 'streamline:audio-devices@1';
 describe('the local output on the null backend', () => {
 	let app: RunningApp;
 
+	const windowId = 'local-output-a';
+
 	const state = async (interfaceId: string): Promise<Record<string, unknown>> => {
 		const entries = await app.inspect.call<unknown>('store_dump');
 		const entry = Array.isArray(entries)
@@ -59,7 +61,7 @@ describe('the local output on the null backend', () => {
 						updatedAt: 0,
 						instances: [
 							{
-								id: 'local-output-a',
+								id: windowId,
 								moduleId: 'streamline.local-output',
 								title: 'Local Output',
 								x: 40,
@@ -110,7 +112,7 @@ describe('the local output on the null backend', () => {
 		await assert.rejects(
 			app.inspect.call('rpc', {
 				command: 'output_select',
-				args: { deviceId: 'pipewire:headphones' }
+				args: { windowId, deviceId: 'pipewire:headphones' }
 			}),
 			/the null backend has no output devices/
 		);

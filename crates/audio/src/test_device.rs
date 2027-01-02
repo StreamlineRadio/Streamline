@@ -4,8 +4,8 @@
 //! backend error. As on PipeWire, a stream that closes reports that its device is gone.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,70 @@ use crate::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE};
 pub const DEVICE_THREAD: &str = "silent-device";
 const CALLBACKS_PER_ERROR: usize = 10;
 
+/// The devices that don't call back for now.
+static STANDING_STILL: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+/// The device stops calling back without a word, as an unplugged one does on PipeWire, or goes on.
+pub fn stand_still(name: &'static str, stands_still: bool) {
+    let mut names = STANDING_STILL.lock().unwrap();
+    names.retain(|other| *other != name);
+    names.extend(stands_still.then_some(name));
+}
+
+/// The devices whose host doesn't answer for now.
+static HANGING: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+/// Opening and closing the device waits until its host answers again.
+pub fn hang(name: &'static str, hangs: bool) {
+    let mut names = HANGING.lock().unwrap();
+    names.retain(|other| *other != name);
+    names.extend(hangs.then_some(name));
+}
+
+/// The loudest sample that each device got from the app.
+static LOUDEST: Mutex<Vec<(&str, f32)>> = Mutex::new(Vec::new());
+
+/// The loudest sample that the device got, as a peak without its sign. `None` before the first one.
+pub fn loudest(name: &str) -> Option<f32> {
+    let loudest = LOUDEST.lock().unwrap();
+    let heard = loudest.iter().find(|(other, _)| *other == name);
+    heard.map(|(_, peak)| *peak)
+}
+
+fn hear(name: &'static str, buffer: &[f32]) {
+    let peak = buffer
+        .iter()
+        .fold(0.0, |peak: f32, sample| peak.max(sample.abs()));
+    let mut loudest = LOUDEST.lock().unwrap();
+    match loudest.iter_mut().find(|(other, _)| *other == name) {
+        Some((_, before)) => *before = before.max(peak),
+        None => loudest.push((name, peak)),
+    }
+}
+
+/// The devices whose driver panics the next time that it opens them.
+static CRASHING: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
+/// Opening the device panics, one time.
+pub fn crash(name: &'static str) {
+    CRASHING.lock().unwrap().push(name);
+}
+
+fn crash_if_asked(name: &str) {
+    let mut names = CRASHING.lock().unwrap();
+    let crashing = names.iter().position(|other| *other == name);
+    let crashing = crashing.map(|index| names.remove(index));
+    drop(names);
+    assert_eq!(crashing, None, "the driver crashes");
+}
+
+fn wait_for_the_host_of(name: &str) {
+    // A test that fails must end.
+    while HANGING.lock().unwrap().contains(&name) && !thread::panicking() {
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// A device with this name.
 pub fn silent_device(name: &'static str) -> cpal::Device {
     silent_device_on(HostId::Custom, name)
@@ -43,8 +107,13 @@ pub fn silent_device_on(host: HostId, name: &'static str) -> cpal::Device {
     .into()
 }
 
+/// A device on another host than that of `silent_device`.
+pub fn silent_device_elsewhere(name: &'static str) -> cpal::Device {
+    silent_device_on(cpal::ALL_HOSTS[0], name)
+}
+
 /// A device that takes this many frames at once, whatever it is asked.
-pub(crate) fn silent_device_of(name: &'static str, frames: usize) -> cpal::Device {
+pub fn silent_device_of(name: &'static str, frames: usize) -> cpal::Device {
     CustomDevice::from_device(SilentDevice {
         host: HostId::Custom,
         name,
@@ -69,7 +138,7 @@ pub fn microphone(name: &'static str, channels: ChannelCount, sample_rate: u32) 
 }
 
 /// A microphone at 48 kHz that brings this many frames at once, whatever it is asked.
-pub(crate) fn microphone_of(name: &'static str, frames: usize) -> cpal::Device {
+pub fn microphone_of(name: &'static str, frames: usize) -> cpal::Device {
     CustomDevice::from_device(SilentDevice {
         host: HostId::Custom,
         name,
@@ -81,7 +150,7 @@ pub(crate) fn microphone_of(name: &'static str, frames: usize) -> cpal::Device {
 }
 
 /// A microphone that is unplugged while its stream opens. Its host is the one of `leave`.
-pub(crate) fn microphone_that_leaves(name: &'static str) -> cpal::Device {
+pub fn microphone_that_leaves(name: &'static str) -> cpal::Device {
     CustomDevice::from_device(SilentDevice {
         host: cpal::ALL_HOSTS[0],
         name,
@@ -93,7 +162,7 @@ pub(crate) fn microphone_that_leaves(name: &'static str) -> cpal::Device {
 }
 
 /// The first host has no device any more.
-pub(crate) fn leave() {
+pub fn leave() {
     let listing = Listing {
         host: cpal::ALL_HOSTS[0],
         present: Vec::new(),
@@ -245,13 +314,17 @@ impl DeviceTrait for SilentDevice {
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
+        wait_for_the_host_of(self.name);
+        crash_if_asked(self.name);
         let mut buffer = vec![0.0_f32; self.frames * CHANNELS];
         let info = OutputCallbackInfo::new(OutputStreamTimestamp {
             callback: StreamInstant::ZERO,
             playback: StreamInstant::ZERO,
         });
+        let name = self.name;
         Ok(self.call_back(error_callback, move || {
             data_callback(&mut data_of(&mut buffer), &info);
+            hear(name, &buffer);
         }))
     }
 }
@@ -266,6 +339,7 @@ impl SilentDevice {
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = Arc::clone(&running);
         let asks_for_realtime = self.host == HostId::Custom;
+        let name = self.name;
         let thread = thread::Builder::new()
             .name(DEVICE_THREAD.into())
             .spawn(move || {
@@ -277,6 +351,10 @@ impl SilentDevice {
                     if !thread_running.load(Ordering::Relaxed) {
                         return error_callback(ErrorKind::DeviceNotAvailable.into());
                     }
+                    if STANDING_STILL.lock().unwrap().contains(&name) {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
                     callback();
                     if count % CALLBACKS_PER_ERROR == 0 {
                         let message = format!("error after callback {count}");
@@ -287,6 +365,7 @@ impl SilentDevice {
             })
             .unwrap();
         SilentStream {
+            name,
             running,
             frames: self.frames,
             thread: Some(thread),
@@ -302,6 +381,7 @@ fn data_of(buffer: &mut [f32]) -> Data {
 }
 
 struct SilentStream {
+    name: &'static str,
     running: Arc<AtomicBool>,
     frames: usize,
     thread: Option<JoinHandle<()>>,
@@ -327,6 +407,7 @@ impl StreamTrait for SilentStream {
 
 impl Drop for SilentStream {
     fn drop(&mut self) {
+        wait_for_the_host_of(self.name);
         self.running.store(false, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();

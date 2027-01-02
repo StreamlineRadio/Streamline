@@ -188,7 +188,7 @@ pub(crate) struct FoundDevice {
     pub(crate) plugged: Option<PluggedDevice>,
 }
 
-#[cfg(all(test, debug_assertions))]
+#[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
 impl From<cpal::Device> for FoundDevice {
     fn from(device: cpal::Device) -> Self {
         let plugged = device

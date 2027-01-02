@@ -39,21 +39,22 @@ pub async fn settings_set(
     let toasts = Arc::clone(&toasts);
     blocking(move || match key {
         SettingKey::AudioHost => change_audio_host(&settings, value, |host| {
-            // First, since the output can wait long for a device.
             device_watch.set_host(host);
             audio::change_host(audio_engine.as_deref(), &toasts, host);
         }),
         SettingKey::AudioClock => {
             settings.set(key, value)?;
-            audio_engine.map_or(Ok(()), |audio_engine| audio_engine.pick_clock(&settings))
+            audio_engine.map_or(Ok(()), |audio_engine| {
+                audio_engine.outputs().pick_clock(&settings, &device_watch)
+            })
         }
         _ => settings.set(key, value),
     })
     .await
 }
 
-/// Held from storing a new `audio.host` until the output has moved to it. Two quick picks would
-/// otherwise move the output in another order than they were stored.
+/// Held from storing a new `audio.host` until the outputs know about it. Two quick picks would
+/// otherwise reach them in another order than they were stored.
 static AUDIO_HOST_CHANGE: Mutex<()> = Mutex::new(());
 
 fn change_audio_host(
@@ -239,8 +240,8 @@ mod tests {
         assert_eq!(host, json!("pulseaudio"));
         let audio_engine = window.state::<Option<Arc<AudioEngine>>>();
         assert_eq!(
-            audio_engine.as_ref().unwrap().host(),
-            Some(AudioHost::PulseAudio)
+            audio_engine.as_ref().unwrap().outputs().host(),
+            AudioHost::PulseAudio
         );
     }
 

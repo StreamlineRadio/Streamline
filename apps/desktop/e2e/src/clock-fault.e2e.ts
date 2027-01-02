@@ -108,9 +108,12 @@ await describeWithIcecast('the app with a live encoder', (icecast) => {
 
 		/** Plays the tone on the output of the sound server, before the stream starts. */
 		const playTone = async (app: RunningApp): Promise<void> => {
-			const { engine } = await readStats(app.inspect);
 			// Nothing may play when this is another device: it could be one that someone hears.
-			assert.equal(engine.outputDevice, `pipewire:${OUTPUT_NAME}`);
+			await waitUntil('the output of the sound server', async () => {
+				const { engine } = await readStats(app.inspect);
+				assert.deepEqual(engine.outputDevices, [`pipewire:${OUTPUT_NAME}`]);
+				return true;
+			});
 			await app.inspect.call('rpc', {
 				command: 'layout_save',
 				args: {

@@ -75,7 +75,8 @@ impl Playhead {
     }
 }
 
-/// A consumer for `FanOut::start`, which runs it at 30 Hz. Publishes the player's position in
+/// A consumer for `FanOut::start`, which runs it at 30 Hz. It asks for the playhead every time, since
+/// the device that the song is heard on can be another one by then. Publishes the player's position in
 /// seconds as the live field `position` of `instance`, on `DECK_INTERFACE`, while the player
 /// plays. When it stops for a pause, it publishes the position it rests at once more. When the
 /// song ended or faded out, the deck is empty, and it publishes 0 once more, and so it does for a
@@ -84,12 +85,13 @@ impl Playhead {
 pub fn playhead_publisher(
     store: Arc<Store>,
     instance: impl Into<String>,
-    playhead: Playhead,
+    playhead: impl Fn() -> Playhead + Send + 'static,
 ) -> impl FnMut(&[LevelEntry]) + Send + 'static {
     let instance = instance.into();
     let mut was_playing = false;
     let mut rejected = false;
     move |_| {
+        let playhead = playhead();
         let PlayheadReading { playing, frames } = playhead.reading();
         let publish = playing || was_playing;
         was_playing = playing;
@@ -184,6 +186,11 @@ mod tests {
                 playhead,
                 _control: control,
             }
+        }
+
+        fn publisher(&self, store: Arc<Store>) -> impl FnMut(&[LevelEntry]) + Send + 'static {
+            let playhead = self.playhead.clone();
+            playhead_publisher(store, "deck-a", move || playhead.clone())
         }
 
         /// What the engine does: renders blocks and plays them on the device.
@@ -482,7 +489,7 @@ mod tests {
         let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
         let store = store_with_position();
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        let mut publish = rig.publisher(store);
         rig.player.play();
         rig.render(8);
         rig.device_plays(10);
@@ -499,7 +506,7 @@ mod tests {
         let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
         let store = store_with_position();
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        let mut publish = rig.publisher(store);
 
         publish(&[]);
         assert_eq!(published_position(&subscription), None);
@@ -527,7 +534,7 @@ mod tests {
         let mut rig = Rig::new(&ramp_song(directory.path(), 3_000));
         let store = store_with_position();
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        let mut publish = rig.publisher(store);
         rig.player.play();
         rig.render(6);
         publish(&[]);
@@ -547,7 +554,7 @@ mod tests {
         let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
         let store = store_with_position();
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        let mut publish = rig.publisher(store);
         rig.player.play();
         rig.render(2);
         publish(&[]);
@@ -566,7 +573,7 @@ mod tests {
         let mut rig = Rig::new(&ramp_song(directory.path(), 12_000));
         let store = store_with_position();
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        let mut publish = rig.publisher(store);
         rig.player.play();
         rig.render(6);
         publish(&[]);
@@ -595,7 +602,7 @@ mod tests {
         let mut rig = Rig::new(&ramp_song(directory.path(), 12_000));
         let store = store_with_position();
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        let mut publish = rig.publisher(store);
         rig.player.play();
         rig.render(2);
         publish(&[]);
@@ -618,7 +625,7 @@ mod tests {
         let mut rig = Rig::new(&ramp_song(directory.path(), 3_000));
         let store = store_with_position();
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        let mut publish = rig.publisher(store);
         rig.player.play();
         rig.render(6);
         publish(&[]);
@@ -638,7 +645,7 @@ mod tests {
         let mut rig = Rig::new(&ramp_song(directory.path(), 3_000));
         let store = store_with_position();
         let subscription = store.subscribe(QUEUE_CAPACITY);
-        let mut publish = playhead_publisher(store, "deck-a", rig.playhead.clone());
+        let mut publish = rig.publisher(store);
         rig.player.play();
         rig.render(6);
         publish(&[]);
@@ -664,7 +671,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut rig = Rig::new(&ramp_song(directory.path(), 6_000));
         let unregistered = Arc::new(Store::new(1));
-        let mut publish = playhead_publisher(unregistered, "deck-a", rig.playhead.clone());
+        let mut publish = rig.publisher(unregistered);
         rig.player.play();
         rig.render(4);
 

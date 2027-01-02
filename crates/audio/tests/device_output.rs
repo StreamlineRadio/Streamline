@@ -151,10 +151,11 @@ fn real_device_list_has_ids_names_and_one_default() {
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_without_a_stored_id_opens_the_listed_default() {
-    let mut setup = start_engine();
+    let setup = start_engine();
     let mut sink = setup
         .engine
-        .output_sink(Backend::Device, setup.clock.clone())
+        .output_sinks()
+        .take(Backend::Device, setup.clock.clone())
         .unwrap();
 
     sink.open(chosen_host(), None).unwrap();
@@ -174,10 +175,11 @@ fn real_device_without_a_stored_id_opens_the_listed_default() {
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
-    let mut setup = start_engine();
+    let setup = start_engine();
     let mut sink = setup
         .engine
-        .output_sink(Backend::Device, setup.clock.clone())
+        .output_sinks()
+        .take(Backend::Device, setup.clock.clone())
         .unwrap();
     sink.open(chosen_host(), chosen_device().as_deref())
         .unwrap();
@@ -231,10 +233,11 @@ fn real_device_opens_with_256_frames_and_is_the_engine_clock() {
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_missing_id_fails_and_leaves_the_open_one_playing() {
-    let mut setup = start_engine();
+    let setup = start_engine();
     let mut sink = setup
         .engine
-        .output_sink(Backend::Device, setup.clock.clone())
+        .output_sinks()
+        .take(Backend::Device, setup.clock.clone())
         .unwrap();
     sink.open(chosen_host(), chosen_device().as_deref())
         .unwrap();
@@ -261,10 +264,11 @@ fn real_device_missing_id_fails_and_leaves_the_open_one_playing() {
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_reopening_moves_the_sink_and_the_clock_to_the_new_stream() {
-    let mut setup = start_engine();
+    let setup = start_engine();
     let mut sink = setup
         .engine
-        .output_sink(Backend::Device, setup.clock.clone())
+        .output_sinks()
+        .take(Backend::Device, setup.clock.clone())
         .unwrap();
     let device_id = chosen_device();
     sink.open(chosen_host(), device_id.as_deref()).unwrap();
@@ -297,10 +301,11 @@ fn real_device_reopening_moves_the_sink_and_the_clock_to_the_new_stream() {
 #[cfg(debug_assertions)]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_that_fails_like_an_unplugged_one_hands_the_clock_to_the_timer() {
-    let mut setup = start_engine();
+    let setup = start_engine();
     let mut sink = setup
         .engine
-        .output_sink(Backend::Device, setup.clock.clone())
+        .output_sinks()
+        .take(Backend::Device, setup.clock.clone())
         .unwrap();
     sink.open(chosen_host(), chosen_device().as_deref())
         .unwrap();
@@ -328,10 +333,11 @@ fn real_device_that_fails_like_an_unplugged_one_hands_the_clock_to_the_timer() {
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_closing_hands_the_clock_back_to_the_timer() {
-    let mut setup = start_engine();
+    let setup = start_engine();
     let mut sink = setup
         .engine
-        .output_sink(Backend::Device, setup.clock.clone())
+        .output_sinks()
+        .take(Backend::Device, setup.clock.clone())
         .unwrap();
     sink.open(chosen_host(), chosen_device().as_deref())
         .unwrap();
@@ -365,7 +371,7 @@ fn real_device_playhead_is_the_song_the_device_has_played_less_what_is_queued_an
     let playhead = player.playhead(clock.clone());
     let (writer, _encoder_side) = block_ring(64);
     let (levels, _levels_reader) = level_ring(8);
-    let mut engine = Engine::start(
+    let engine = Engine::start(
         builder.compile(bus.output).unwrap(),
         Backend::Device.clock(clock.clone()),
         writer,
@@ -386,7 +392,10 @@ fn real_device_playhead_is_the_song_the_device_has_played_less_what_is_queued_an
         assert!(Instant::now() < loaded_deadline, "the deck never loaded");
         thread::sleep(Duration::from_millis(1));
     }
-    let mut sink = engine.output_sink(Backend::Device, clock.clone()).unwrap();
+    let mut sink = engine
+        .output_sinks()
+        .take(Backend::Device, clock.clone())
+        .unwrap();
     sink.open(chosen_host(), chosen_device().as_deref())
         .unwrap();
     wait_for_device_clock(&clock);

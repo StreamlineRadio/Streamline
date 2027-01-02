@@ -78,6 +78,13 @@ pub struct ParameterHandle {
     shared: Arc<SharedParameter>,
 }
 
+/// Handles are equal when they set the same parameter.
+impl PartialEq for ParameterHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+}
+
 impl ParameterHandle {
     pub fn new(initial: f32) -> Self {
         Self {
@@ -153,6 +160,12 @@ impl Parameter {
         self.take_over();
         self.ramp = Ramp::between(value, self.ramp.end);
         self.shared.keep(self.ramp);
+    }
+
+    /// Is at the target from the next block on, without a ramp.
+    pub fn jump(&mut self) {
+        self.has_started = true;
+        self.ramp = Ramp::at(self.shared.target());
     }
 
     /// Before its first block, goes on with the ramp of the render side that rendered last.

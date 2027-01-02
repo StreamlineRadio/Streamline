@@ -51,8 +51,8 @@ pub mod sink;
 pub mod tap;
 #[cfg(test)]
 mod test_decks;
-#[cfg(all(test, debug_assertions))]
-mod test_device;
+#[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
+pub mod test_device;
 #[cfg(test)]
 mod test_nodes;
 pub mod utility;

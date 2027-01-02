@@ -5,7 +5,6 @@ author = "Streamline"
 homepage = "https://github.com/StreamlineRadio/Streamline"
 hostApi = "^1.0.0"
 kind = "window"
-singleton = true
 implements = ["streamline:local-output@1"]
 
 [ui]

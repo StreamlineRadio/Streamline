@@ -7,10 +7,12 @@
 	"local_output_no_engine": "Geen audio-engine, dus hier speelt niets af.",
 	"local_output_status_missing": "Apparaat ontbreekt. De stream gaat door.",
 	"local_output_status_none": "Geen uitvoerapparaat. De stream gaat door.",
+	"local_output_status_opening": "Het apparaat wordt geopend. De stream gaat door.",
+	"local_output_status_pick": "Kies een apparaat om op af te spelen. De stream gaat door.",
 	"local_output_pick_not_found": "Dat apparaat is er niet meer.",
 	"local_output_pick_unsupported": "Dat apparaat kan geen 48 kHz stereo afspelen.",
 	"local_output_pick_failed": "Dat apparaat is niet geopend.",
-	"local_output_pick_not_saved": "Speelt af, maar Streamline kon de keuze niet bewaren voor de volgende start.",
+	"local_output_pick_too_many": "Streamline speelt op hoogstens 8 apparaten.",
 	"local_output_volume": "Volume",
 	"local_output_volume_db": "{decibels} dB",
 	"local_output_volume_silent": "-inf"

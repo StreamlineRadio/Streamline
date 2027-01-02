@@ -1,34 +1,48 @@
-//! The commands of the Local Output: they pick a device and set the volume. The devices are in the
-//! store, see `DeviceWatch`.
+//! The commands of the Local Output windows: they pick a device and set the volume of one window. The
+//! settings of the window keep both. The devices are in the store, see `DeviceWatch`.
 
 use std::sync::Arc;
 
 use streamline_broadcast::audio::AudioEngine;
-use streamline_broadcast::local_output::{self, OutputError};
-use streamline_core::settings::Settings;
+use streamline_broadcast::local_output::OutputError;
+use streamline_broadcast::outputs::OutputSettings;
+use streamline_core::layouts::Layouts;
 use tauri::State;
 
-/// Plays the output on the device with this id, from the devices in the store, and makes it the clock.
-/// The next start opens it again. When it doesn't open, the output stays as it was.
+/// Plays a Local Output window on the device with this id, from the devices in the store. The next
+/// start opens it again. When it doesn't open, the window plays on where it did.
 #[tauri::command]
 pub async fn output_select(
     audio_engine: State<'_, Option<Arc<AudioEngine>>>,
-    settings: State<'_, Arc<Settings>>,
+    layouts: State<'_, Layouts>,
+    window_id: String,
     device_id: String,
 ) -> Result<(), OutputError> {
     let audio_engine = engine(&audio_engine)?;
-    let settings = Arc::clone(&settings);
-    blocking(move || local_output::pick_device(&audio_engine, &settings, &device_id)).await
+    let layouts = layouts.inner().clone();
+    blocking(move || {
+        audio_engine.outputs().pick(&window_id, &device_id, || {
+            let value = device_id.as_str().into();
+            layouts.keep_setting(&window_id, OutputSettings::DEVICE_ID, value);
+        })
+    })
+    .await
 }
 
-/// Linear gain, from 0 to 1. Only the device gets it: the encoders don't.
+/// Linear gain, from 0 to 1, for what this window plays. The encoders don't get it.
 #[tauri::command]
 pub async fn output_set_volume(
     audio_engine: State<'_, Option<Arc<AudioEngine>>>,
+    layouts: State<'_, Layouts>,
+    window_id: String,
     volume: f64,
 ) -> Result<(), OutputError> {
     let audio_engine = engine(&audio_engine)?;
-    local_output::set_volume(&audio_engine, volume)
+    audio_engine
+        .outputs()
+        .set_volume(&window_id, volume, |volume| {
+            layouts.keep_setting(&window_id, OutputSettings::VOLUME, volume.into());
+        })
 }
 
 fn engine(
@@ -46,13 +60,22 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(debug_assertions)]
+    use std::sync::mpsc;
+    #[cfg(debug_assertions)]
+    use std::thread;
+    use std::time::Duration;
+
     use serde_json::{Value, json};
     use streamline_audio::backend::Backend;
     use streamline_audio::device_list::list_devices;
     use streamline_broadcast::audio::RunningEngine;
-    use streamline_broadcast::local_output::{INSTANCE, INTERFACE};
+    use streamline_broadcast::local_output::INTERFACE;
+    #[cfg(debug_assertions)]
+    use streamline_broadcast::test_devices::TestDevices;
     use streamline_broadcast::test_host::{null_engine, snapshot_entry};
     use streamline_core::health::Health;
+    use streamline_core::layouts::{LOCAL_OUTPUT_MODULE_ID, WindowPlace};
     use streamline_core::settings::AudioHost;
     use streamline_core::store::Store;
     use streamline_core::toasts::Toasts;
@@ -62,16 +85,21 @@ mod tests {
     use tauri::webview::InvokeRequest;
     use tauri::{WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
+    use tokio::runtime::Runtime;
 
     use super::*;
     use crate::ipc::WEBVIEW_ORIGIN;
+    use crate::module_switches::output_layout;
 
+    /// With two Local Output windows.
     struct App {
         _audio_engine: Option<RunningEngine>,
         _dir: TempDir,
+        _runtime: Runtime,
         store: Arc<Store>,
-        settings: Arc<Settings>,
+        layouts: Layouts,
         window: WebviewWindow<MockRuntime>,
+        outputs: [String; 2],
     }
 
     fn app_with(
@@ -79,20 +107,35 @@ mod tests {
     ) -> App {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("streamline.db");
+        let runtime = Runtime::new().unwrap();
+        let layouts = Layouts::open(
+            Arc::new(Writer::spawn(streamline_db::open(&path).unwrap())),
+            streamline_db::open(&path).unwrap(),
+            runtime.handle().clone(),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let place = WindowPlace {
+            x: 0.0,
+            y: 0.0,
+            width: 480.0,
+            height: 168.0,
+        };
+        let outputs = [(); 2].map(|()| {
+            layouts
+                .add_instance(LOCAL_OUTPUT_MODULE_ID, place, "Main")
+                .id
+        });
         let store = Arc::new(Store::new(1));
         let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
-        let settings = Arc::new(
-            Settings::open(
-                Arc::clone(&store),
-                Arc::new(Writer::spawn(streamline_db::open(&path).unwrap())),
-                streamline_db::open(&path).unwrap(),
-            )
-            .unwrap(),
-        );
         let audio_engine = audio_engine(&store, &toasts);
+        if let Some(audio_engine) = &audio_engine {
+            let layout = layouts.active().as_ref().map(output_layout);
+            audio_engine.outputs().follow(layout, true);
+        }
         let app = mock_builder()
             .manage(audio_engine.as_deref().cloned())
-            .manage(Arc::clone(&settings))
+            .manage(layouts.clone())
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
@@ -102,9 +145,11 @@ mod tests {
         App {
             _audio_engine: audio_engine,
             _dir: dir,
+            _runtime: runtime,
             store,
-            settings,
+            layouts,
             window,
+            outputs,
         }
     }
 
@@ -112,48 +157,58 @@ mod tests {
         app_with(|store, toasts| Some(null_engine(store, toasts)))
     }
 
-    /// The reply as the webview gets it, success or error.
-    fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Value {
-        let reply = get_ipc_response(
-            window,
-            InvokeRequest {
-                cmd: command.into(),
-                callback: CallbackFn(0),
-                error: CallbackFn(1),
-                url: WEBVIEW_ORIGIN.parse().expect("valid url"),
-                body: InvokeBody::Json(args),
-                headers: Default::default(),
-                invoke_key: INVOKE_KEY.to_string(),
-            },
-        );
-        match reply {
-            Ok(body) => body.deserialize().expect("a JSON reply"),
-            Err(err) => err,
-        }
-    }
-
     impl App {
-        fn state(&self) -> Value {
-            snapshot_entry(&self.store, INSTANCE, INTERFACE)
+        /// The reply as the webview gets it, success or error.
+        fn invoke(&self, command: &str, args: Value) -> Value {
+            let reply = get_ipc_response(
+                &self.window,
+                InvokeRequest {
+                    cmd: command.into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: WEBVIEW_ORIGIN.parse().expect("valid url"),
+                    body: InvokeBody::Json(args),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            );
+            match reply {
+                Ok(body) => body.deserialize().expect("a JSON reply"),
+                Err(err) => err,
+            }
+        }
+
+        fn state(&self, window_id: &str) -> Value {
+            snapshot_entry(&self.store, window_id, INTERFACE)
+        }
+
+        /// What the layout keeps of the windows.
+        fn kept(&self) -> [(Option<String>, f32); 2] {
+            let layout = output_layout(&self.layouts.active().expect("a layout"));
+            let kept = layout
+                .windows
+                .into_iter()
+                .map(|window| (window.settings.device_id, window.settings.volume));
+            kept.collect::<Vec<_>>().try_into().expect("two windows")
         }
     }
 
     #[test]
-    fn the_null_backend_opens_no_device() {
+    fn a_device_that_does_not_open_is_not_kept() {
         let app = null_engine_app();
+        let [first, _] = &app.outputs;
 
-        let picked = invoke(
-            &app.window,
+        let picked = app.invoke(
             "output_select",
-            json!({"deviceId": "pipewire:headphones"}),
+            json!({"windowId": first, "deviceId": "pipewire:headphones"}),
         );
 
         assert_eq!(
             picked,
             json!({"kind": "failed", "message": "the null backend has no output devices"})
         );
-        assert_eq!(app.state()["status"], "none");
-        assert_eq!(app.settings.audio_output_device().unwrap(), None);
+        assert_eq!(app.state(first)["status"], "none");
+        assert_eq!(app.kept(), [(None, 1.0), (None, 1.0)]);
     }
 
     #[test]
@@ -161,11 +216,14 @@ mod tests {
         let app = app_with(|_, _| None);
 
         for (command, args) in [
-            ("output_select", json!({"deviceId": "pipewire:headphones"})),
-            ("output_set_volume", json!({"volume": 0.5})),
+            (
+                "output_select",
+                json!({"windowId": "a", "deviceId": "pipewire:headphones"}),
+            ),
+            ("output_set_volume", json!({"windowId": "a", "volume": 0.5})),
         ] {
             assert_eq!(
-                invoke(&app.window, command, args),
+                app.invoke(command, args),
                 json!({"kind": "noEngine"}),
                 "{command}"
             );
@@ -173,54 +231,109 @@ mod tests {
     }
 
     #[test]
-    fn a_device_id_that_is_empty_or_too_long_is_refused_before_the_host_is_asked() {
+    fn a_volume_is_of_one_window_and_its_settings_keep_it() {
         let app = null_engine_app();
+        let [first, second] = &app.outputs;
 
-        for device_id in [String::new(), "x".repeat(257)] {
-            let refused = invoke(&app.window, "output_select", json!({"deviceId": device_id}));
-            assert_eq!(refused["kind"], "invalid", "{refused}");
-        }
-    }
-
-    #[test]
-    fn the_webview_sets_the_volume_and_the_store_shows_it() {
-        let app = null_engine_app();
-
-        let set = invoke(&app.window, "output_set_volume", json!({"volume": 0.5}));
+        let set = app.invoke(
+            "output_set_volume",
+            json!({"windowId": second, "volume": 0.5}),
+        );
 
         assert_eq!(set, Value::Null);
-        assert_eq!(app.state()["volume"], 0.5);
+        assert_eq!(app.state(first)["volume"], 1.0);
+        assert_eq!(app.state(second)["volume"], 0.5);
+        assert_eq!(app.kept(), [(None, 1.0), (None, 0.5)]);
     }
 
     #[test]
-    fn a_volume_outside_0_to_1_is_refused_and_changes_nothing() {
+    fn a_volume_outside_0_to_1_or_of_no_window_is_refused_and_changes_nothing() {
         let app = null_engine_app();
+        let [first, _] = &app.outputs;
 
-        for volume in [json!(-0.1), json!(1.5)] {
-            let refused = invoke(&app.window, "output_set_volume", json!({"volume": volume}));
+        for (window_id, volume) in [(first.as_str(), -0.1), (first, 1.5), ("gone", 0.5)] {
+            let refused = app.invoke(
+                "output_set_volume",
+                json!({"windowId": window_id, "volume": volume}),
+            );
             assert_eq!(refused["kind"], "invalid", "{refused}");
         }
-        assert_eq!(app.state()["volume"], 1.0);
+        assert_eq!(app.state(first)["volume"], 1.0);
+        assert_eq!(app.kept(), [(None, 1.0), (None, 1.0)]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn picks_volumes_and_follows_at_the_same_time_all_end_and_what_plays_is_kept() {
+        type Work = Box<dyn Fn(&App, usize) + Send>;
+        const ROUNDS: usize = 100;
+        let devices = TestDevices::new(&["speakers", "headphones"]);
+        // A command that hangs keeps the app, so that a test that fails doesn't wait to close it.
+        let app = Arc::new(app_with(|store, toasts| {
+            Some(devices.engine(store, toasts))
+        }));
+        let first = app.outputs[0].clone();
+        let device_ids = ["speakers", "headphones"].map(|name| devices.id(name));
+        let (done, all_done) = mpsc::channel();
+        let run = |work: Work| {
+            let (app, done) = (Arc::clone(&app), done.clone());
+            thread::spawn(move || {
+                for round in 0..ROUNDS {
+                    work(&app, round);
+                }
+                done.send(()).unwrap();
+            });
+        };
+
+        for turn in 0..2 {
+            let (window_id, device_ids) = (first.clone(), device_ids.clone());
+            run(Box::new(move |app, round| {
+                let device_id = &device_ids[(round + turn) % 2];
+                let pick = json!({"windowId": window_id, "deviceId": device_id});
+                assert_eq!(app.invoke("output_select", pick), Value::Null);
+            }));
+            let window_id = first.clone();
+            run(Box::new(move |app, round| {
+                let volume = (2 * round + turn) as f64 / (4 * ROUNDS) as f64;
+                let volume = json!({"windowId": window_id, "volume": volume});
+                assert_eq!(app.invoke("output_set_volume", volume), Value::Null);
+            }));
+        }
+        run(Box::new(|app, _round| {
+            let layout = app.layouts.active().as_ref().map(output_layout);
+            let audio_engine = app._audio_engine.as_ref().expect("it runs");
+            audio_engine.outputs().follow(layout, true);
+        }));
+
+        for _ in 0..5 {
+            let done = all_done.recv_timeout(Duration::from_secs(20));
+            done.expect("a command waits for another one");
+        }
+        let plays = app.state(&first);
+        let [(device_id, volume), _] = app.kept();
+        assert_eq!(plays["status"], "open");
+        assert_eq!(plays["deviceId"], json!(device_id));
+        assert_eq!(plays["volume"], json!(volume));
     }
 
     /// Opens the default device of the host, at a volume of 0.
     #[test]
     #[ignore = "needs an audio device: run with --ignored"]
-    fn real_device_a_picked_device_plays_and_is_stored_for_the_next_start() {
+    fn real_device_a_picked_device_plays_and_its_window_keeps_it() {
         let app = app_with(|store, toasts| {
             streamline_broadcast::audio::start(
                 Ok(Backend::Device),
                 AudioHost::Auto,
-                None,
                 store,
                 toasts,
                 &Health::new(Arc::clone(store)),
             )
         });
-        assert_eq!(
-            invoke(&app.window, "output_set_volume", json!({"volume": 0.0})),
-            Value::Null
-        );
+        let [first, second] = &app.outputs;
+        for window_id in [first, second] {
+            let silent = json!({"windowId": window_id, "volume": 0.0});
+            assert_eq!(app.invoke("output_set_volume", silent), Value::Null);
+        }
         let default = list_devices(Backend::Device, AudioHost::Auto)
             .unwrap()
             .outputs
@@ -228,19 +341,15 @@ mod tests {
             .find(|device| device.is_default)
             .expect("a default device");
 
-        let picked = invoke(
-            &app.window,
+        let picked = app.invoke(
             "output_select",
-            json!({"deviceId": default.id}),
+            json!({"windowId": second, "deviceId": default.id}),
         );
 
         assert_eq!(picked, Value::Null);
-        assert_eq!(app.state()["status"], "open");
-        assert_eq!(app.state()["deviceId"], default.id);
-        assert_eq!(app.state()["deviceName"], default.name);
-        assert_eq!(
-            app.settings.audio_output_device().unwrap().as_deref(),
-            Some(default.id.as_str())
-        );
+        assert_eq!(app.state(second)["status"], "open");
+        assert_eq!(app.state(second)["deviceId"], default.id);
+        assert_eq!(app.state(second)["deviceName"], default.name);
+        assert_eq!(app.kept(), [(None, 0.0), (Some(default.id), 0.0)]);
     }
 }

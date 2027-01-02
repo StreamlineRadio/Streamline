@@ -45,7 +45,7 @@ interface Places {
 	outputs: Rects[];
 }
 
-/** All Encoders windows, and all Local Output windows, show the same, and a change in one shows in the others. */
+/** All Encoders windows show the same, and each Local Output window has an output of its own. */
 describe('two Encoders windows and two Local Output windows in the app', () => {
 	let app: RunningApp;
 	let port: number;
@@ -264,7 +264,7 @@ describe('two Encoders windows and two Local Output windows in the app', () => {
 		await app?.stop();
 	});
 
-	it('shows the same encoders in both Encoders windows, and the same output in both Local Output windows', async () => {
+	it('shows the same encoders in both Encoders windows, and no device in either Local Output window', async () => {
 		assert.deepEqual(await cardNames(ENCODERS_WINDOWS[0]), ['Main']);
 		assert.deepEqual(await cardNames(ENCODERS_WINDOWS[1]), ['Main']);
 		assert.deepEqual(await deviceList(OUTPUT_WINDOWS[0]), {
@@ -363,7 +363,7 @@ describe('two Encoders windows and two Local Output windows in the app', () => {
 		await expectNothingMoved(before, 'after an encoder was deleted', [`card ${secondId}`]);
 	});
 
-	it('shows a new volume of one Local Output window in the other', async () => {
+	it('gives each Local Output window a volume of its own', async () => {
 		const before = await places();
 
 		await app.ui.executeScript(
@@ -374,19 +374,11 @@ describe('two Encoders windows and two Local Output windows in the app', () => {
 			inWindow(OUTPUT_WINDOWS[0], 'input[aria-label="Volume"]')
 		);
 
-		for (const windowId of OUTPUT_WINDOWS) {
-			await waitUntil(
-				`the volume in ${windowId}`,
-				async () => (await outputText(windowId, 'local-output-volume')) === '-6.0 dB'
-			);
-		}
-		assert.equal(
-			await app.ui.executeScript<string>(
-				`return document.querySelector(arguments[0]).value;`,
-				inWindow(OUTPUT_WINDOWS[1], 'input[aria-label="Volume"]')
-			),
-			'0.5'
+		await waitUntil(
+			'the volume in the first window',
+			async () => (await outputText(OUTPUT_WINDOWS[0], 'local-output-volume')) === '-6.0 dB'
 		);
+		assert.equal(await outputText(OUTPUT_WINDOWS[1], 'local-output-volume'), '0.0 dB');
 		await expectNothingMoved(before, 'after the volume changed');
 	});
 });

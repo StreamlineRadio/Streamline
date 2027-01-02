@@ -1,15 +1,18 @@
-//! The clock that the user picked in `audio.clock`: the automatic choice, which is the device of the
-//! Local Output, the timer, or any device that is open. While the picked device isn't there, the
-//! timer paces the engine, and the setting keeps the pick.
+//! The clock that the user picked in `audio.clock`: the automatic choice, the timer, or any device that
+//! is open. Automatic is the device of the first Local Output in the layout, and of the next one while
+//! that has none that plays. While a picked device isn't there, the timer paces the engine, and the
+//! setting keeps the pick.
 //!
 //! The devices to pick from are the `audio-clock` instance of `streamline:audio-clock@1`.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 #[cfg(any(test, debug_assertions))]
 use streamline_audio::clock::ClockSource;
 use streamline_audio::clock::{ClockChoice, ClockDevice, ClockState};
+use streamline_audio::device_watch::Listed;
 use streamline_core::settings::{AUTOMATIC_CLOCK, TIMER_CLOCK};
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 
@@ -22,9 +25,12 @@ pub(crate) struct ClockPicker {
     choice: ClockChoice,
     /// The value of `audio.clock`.
     setting: String,
-    local_output: Arc<ClockState>,
+    /// Of the devices that the Local Outputs play on, in the order of the layout.
+    outputs: Vec<Arc<ClockState>>,
     /// No device ever attaches to this one, so the engine runs on the timer.
     timer: Arc<ClockState>,
+    /// When the picked device was last seen to be lost. `None` once it plays or records again.
+    lost_at: Option<Instant>,
     offered: Vec<OfferedDevice>,
 }
 
@@ -35,16 +41,13 @@ struct OfferedDevice {
     is_input: bool,
     /// The picked device is offered too while it isn't there.
     is_there: bool,
+    /// Whether a Local Output can play on it now.
+    is_plugged_in: bool,
 }
 
 impl ClockPicker {
-    /// Registers the interface. The engine has the clock of the Local Output, and keeps it until
-    /// `pick`.
-    pub(crate) fn new(
-        store: Arc<Store>,
-        choice: ClockChoice,
-        local_output: Arc<ClockState>,
-    ) -> Self {
+    /// Registers the interface. The engine started with the clock `timer`, which no device has.
+    pub(crate) fn new(store: Arc<Store>, choice: ClockChoice, timer: Arc<ClockState>) -> Self {
         store.register_interface(
             INTERFACE,
             InterfaceSchema::new().field("devices", FieldType::Json),
@@ -53,68 +56,148 @@ impl ClockPicker {
             store,
             choice,
             setting: AUTOMATIC_CLOCK.to_owned(),
-            local_output,
-            timer: ClockState::new(),
+            outputs: Vec::new(),
+            timer,
+            lost_at: None,
             offered: Vec::new(),
         };
         picker.publish();
         picker
     }
 
-    pub(crate) fn pick(&mut self, setting: String, open_devices: &[ClockDevice]) {
+    pub(crate) fn pick(
+        &mut self,
+        setting: String,
+        open_devices: &[ClockDevice],
+        listed: impl FnOnce(&str) -> Listed,
+    ) {
         tracing::info!(clock = setting, "the clock of the engine was picked");
         self.setting = setting;
-        self.follow(open_devices);
+        self.lost_at = None;
+        self.follow(open_devices, listed);
+    }
+
+    /// A device is gone, and it closes.
+    pub(crate) fn lose(&mut self, device_id: &str) {
+        if self.setting == device_id {
+            self.lost_at = Some(Instant::now());
+        }
+    }
+
+    /// The Local Outputs play on other devices now.
+    pub(crate) fn set_outputs(&mut self, outputs: Vec<Arc<ClockState>>) {
+        self.outputs = outputs;
+        if self.setting == AUTOMATIC_CLOCK {
+            let clock = Arc::clone(self.first_output());
+            self.choice.choose(&clock);
+        }
+    }
+
+    /// A Local Output is about to play on this device, as one of `outputs`. When it is to pace the
+    /// engine, it does so from its first block.
+    pub(crate) fn output_opens(
+        &mut self,
+        device_id: &str,
+        clock: &Arc<ClockState>,
+        outputs: Vec<Arc<ClockState>>,
+    ) {
+        self.set_outputs(outputs);
+        if self.setting == device_id {
+            self.choice.choose(clock);
+        }
+    }
+
+    /// The clock of the first Local Output with a device that plays. While none of them plays, that of
+    /// the first one, since it can call back again.
+    pub(crate) fn first_output(&self) -> &Arc<ClockState> {
+        let mut outputs = self.outputs.iter();
+        let playing = outputs.find(|clock| !clock.is_lost());
+        playing.or(self.outputs.first()).unwrap_or(&self.timer)
     }
 
     /// Follows the devices that are open now. One that opens while it is the pick paces the engine
-    /// from then on, also on air.
-    pub(crate) fn follow(&mut self, open_devices: &[ClockDevice]) {
+    /// from then on, also on air. `listed` tells what the audio host says of a device.
+    pub(crate) fn follow(
+        &mut self,
+        open_devices: &[ClockDevice],
+        listed: impl FnOnce(&str) -> Listed,
+    ) {
         let picked = open_devices.iter().find(|open| open.id == self.setting);
+        if let Some(picked) = picked {
+            self.lost_at = picked.clock.is_lost().then(Instant::now);
+        }
         let clock = match (self.setting.as_str(), picked) {
-            (AUTOMATIC_CLOCK, _) => &self.local_output,
+            (AUTOMATIC_CLOCK, _) => self.first_output(),
             (_, Some(picked)) => &picked.clock,
             // The timer was picked, or a device that isn't open.
             _ => &self.timer,
         };
-        self.choice.choose(clock);
+        let clock = Arc::clone(clock);
+        self.choice.choose(&clock);
 
-        let offered = self.offer(open_devices);
+        let offered = self.offer(open_devices, listed);
         if offered != self.offered {
             self.offered = offered;
             self.publish();
         }
     }
 
-    fn offer(&self, open_devices: &[ClockDevice]) -> Vec<OfferedDevice> {
+    fn offer(
+        &self,
+        open_devices: &[ClockDevice],
+        listed: impl FnOnce(&str) -> Listed,
+    ) -> Vec<OfferedDevice> {
+        let is_there = |open: &ClockDevice| !open.clock.is_lost();
         let mut offered: Vec<OfferedDevice> = open_devices
             .iter()
+            .filter(|open| is_there(open) || open.id == self.setting)
             .map(|open| OfferedDevice {
                 id: open.id.clone(),
                 name: open.name.clone(),
                 is_input: open.is_input,
-                is_there: !open.clock.is_lost(),
+                is_there: is_there(open),
+                is_plugged_in: is_there(open),
             })
-            .filter(|device| device.is_there || device.id == self.setting)
             .collect();
         let is_device = ![AUTOMATIC_CLOCK, TIMER_CLOCK].contains(&self.setting.as_str());
         if is_device && !offered.iter().any(|device| device.id == self.setting) {
-            let known = self.offered.iter().find(|device| device.id == self.setting);
-            offered.push(OfferedDevice {
-                id: self.setting.clone(),
-                // Not known when it hasn't been there since the start of the app.
-                name: known.map_or_else(|| self.setting.clone(), |device| device.name.clone()),
-                is_input: known.is_some_and(|device| device.is_input),
-                is_there: false,
-            });
+            offered.push(self.closed_pick(listed(&self.setting)));
         }
         offered
+    }
+
+    /// The picked device while it isn't open. The host tells up to 2 s late that a device was
+    /// unplugged, so what it said before the loss doesn't count.
+    fn closed_pick(&self, listed: Listed) -> OfferedDevice {
+        let is_heard_since = self
+            .lost_at
+            .is_none_or(|lost_at| listed.asked_at.is_some_and(|asked_at| asked_at > lost_at));
+        let is_plugged_in = listed.device.is_some() && is_heard_since;
+        let known = self.offered.iter().find(|known| known.id == self.setting);
+        let (name, is_input) = match (listed.device, known) {
+            (Some(device), _) => (device.name, device.is_input),
+            (None, Some(known)) => (known.name.clone(), known.is_input),
+            // It hasn't been there since the start of the app.
+            (None, None) => (self.setting.clone(), false),
+        };
+        OfferedDevice {
+            id: self.setting.clone(),
+            name,
+            is_input,
+            is_there: false,
+            is_plugged_in,
+        }
     }
 
     /// What paces the engine now, for dev-inspect's `stats` and the tests.
     #[cfg(any(test, debug_assertions))]
     pub(crate) fn source(&self) -> ClockSource {
         self.choice.chosen().source()
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn chosen(&self) -> &Arc<ClockState> {
+        self.choice.chosen()
     }
 
     fn publish(&self) {
@@ -124,6 +207,7 @@ impl ClockPicker {
                 "name": device.name,
                 "isInput": device.is_input,
                 "isThere": device.is_there,
+                "isPluggedIn": device.is_plugged_in,
             })
         });
         let fields = Map::from_iter([("devices".to_owned(), Value::from_iter(devices))]);
@@ -135,20 +219,24 @@ impl ClockPicker {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use streamline_audio::BLOCK_FRAMES;
     use streamline_audio::clock::EngineClock;
+    use streamline_audio::device_watch::ListedDevice;
     use streamline_audio::engine::Clock;
 
     use super::*;
     use crate::test_host::snapshot_entry;
 
-    /// An engine clock with the picker, and the devices that are open. The first is of the Local
-    /// Output.
+    /// An engine clock with the picker, and the devices that are open. The Local Outputs play on the
+    /// first two.
     struct Desk {
         store: Arc<Store>,
         engine_clock: EngineClock,
         picker: ClockPicker,
         open: Vec<ClockDevice>,
+        listed: Listed,
     }
 
     fn device(name: &str, clock: &Arc<ClockState>) -> ClockDevice {
@@ -163,31 +251,53 @@ mod tests {
     impl Desk {
         fn new() -> Self {
             let store = Arc::new(Store::new(1));
-            let local_output = ClockState::new();
-            let engine_clock = EngineClock::new(Arc::clone(&local_output));
-            let picker = ClockPicker::new(
-                Arc::clone(&store),
-                engine_clock.choice(),
-                Arc::clone(&local_output),
-            );
+            let timer = ClockState::new();
+            let engine_clock = EngineClock::new(Arc::clone(&timer));
+            let picker = ClockPicker::new(Arc::clone(&store), engine_clock.choice(), timer);
             let mut desk = Self {
                 store,
                 engine_clock,
                 picker,
-                open: vec![device("speakers", &local_output)],
+                open: ["speakers", "headphones", "microphone"]
+                    .map(|name| device(name, &ClockState::new()))
+                    .into(),
+                listed: Listed::default(),
             };
-            for name in ["headphones", "microphone"] {
-                desk.open.push(device(name, &ClockState::new()));
-            }
             for open in &desk.open {
                 open.clock.attach();
             }
-            desk.picker.follow(&desk.open);
+            desk.play_on(&[0, 1]);
+            desk.follow();
             desk
         }
 
+        fn follow(&mut self) {
+            let listed = |_: &str| self.listed.clone();
+            self.picker.follow(&self.open, listed);
+        }
+
+        /// The host said this long after now whether the picked device is plugged in.
+        fn hears(&mut self, name: Option<&str>, after: Duration) {
+            self.listed = Listed {
+                asked_at: Some(Instant::now() + after),
+                device: name.map(|name| ListedDevice {
+                    name: name.to_owned(),
+                    is_input: false,
+                }),
+            };
+        }
+
+        /// The Local Outputs play on these of the open devices.
+        fn play_on(&mut self, indexes: &[usize]) {
+            let clocks = indexes
+                .iter()
+                .map(|index| Arc::clone(&self.open[*index].clock));
+            self.picker.set_outputs(clocks.collect());
+        }
+
         fn pick(&mut self, setting: &str) {
-            self.picker.pick(setting.to_owned(), &self.open);
+            let listed = |_: &str| self.listed.clone();
+            self.picker.pick(setting.to_owned(), &self.open, listed);
         }
 
         /// The name of the device that paces the engine, once all have played a while.
@@ -206,6 +316,13 @@ mod tests {
 
         fn offered(&self) -> Value {
             snapshot_entry(&self.store, INSTANCE, INTERFACE)["devices"].clone()
+        }
+
+        fn is_plugged_in(&self, name: &str) -> bool {
+            let offered = self.offered();
+            let mut devices = offered.as_array().unwrap().iter();
+            let device = devices.find(|device| device["name"] == name).unwrap();
+            device["isPluggedIn"].as_bool().unwrap()
         }
 
         fn is_there(&self) -> Vec<(String, bool)> {
@@ -242,15 +359,53 @@ mod tests {
     }
 
     #[test]
+    fn automatic_is_the_first_output_that_plays() {
+        let mut desk = Desk::new();
+        assert_eq!(desk.clock_after_a_while(), Some("speakers"));
+
+        desk.open[0].clock.lose();
+        desk.follow();
+        assert_eq!(desk.clock_after_a_while(), Some("headphones"));
+        desk.open[0].clock.attach();
+        desk.follow();
+        assert_eq!(desk.clock_after_a_while(), Some("speakers"), "it is back");
+
+        desk.play_on(&[1, 0]);
+        assert_eq!(desk.clock_after_a_while(), Some("headphones"));
+        desk.play_on(&[0]);
+        assert_eq!(desk.clock_after_a_while(), Some("speakers"));
+        desk.play_on(&[]);
+        assert_eq!(desk.clock_after_a_while(), None, "nothing plays here");
+    }
+
+    #[test]
+    fn an_output_that_opens_paces_the_engine_at_once_only_when_it_is_to() {
+        let mut desk = Desk::new();
+        let opens = |desk: &mut Desk, id| {
+            let clock = ClockState::new();
+            let mut outputs = desk.picker.outputs.clone();
+            outputs.push(Arc::clone(&clock));
+            desk.picker.output_opens(id, &clock, outputs);
+            Arc::ptr_eq(desk.picker.choice.chosen(), &clock)
+        };
+
+        assert!(!opens(&mut desk, "host:monitor"), "it is not the first");
+        desk.pick("host:monitor");
+        assert!(opens(&mut desk, "host:monitor"));
+        desk.pick(TIMER_CLOCK);
+        assert!(!opens(&mut desk, "host:monitor"));
+    }
+
+    #[test]
     fn every_device_that_is_open_can_be_picked() {
         let desk = Desk::new();
 
         assert_eq!(
             desk.offered(),
             json!([
-                { "id": "host:speakers", "name": "speakers", "isInput": false, "isThere": true },
-                { "id": "host:headphones", "name": "headphones", "isInput": false, "isThere": true },
-                { "id": "host:microphone", "name": "microphone", "isInput": true, "isThere": true },
+                { "id": "host:speakers", "name": "speakers", "isInput": false, "isThere": true, "isPluggedIn": true },
+                { "id": "host:headphones", "name": "headphones", "isInput": false, "isThere": true, "isPluggedIn": true },
+                { "id": "host:microphone", "name": "microphone", "isInput": true, "isThere": true, "isPluggedIn": true },
             ])
         );
     }
@@ -262,7 +417,7 @@ mod tests {
         assert_eq!(desk.clock_after_a_while(), Some("headphones"));
 
         let closed = desk.open.remove(1);
-        desk.picker.follow(&desk.open);
+        desk.follow();
         assert_eq!(desk.clock_after_a_while(), None);
         assert_eq!(
             desk.is_there(),
@@ -278,7 +433,7 @@ mod tests {
         desk.open.push(device("headphones", &ClockState::new()));
         drop(closed);
         desk.open[2].clock.attach();
-        desk.picker.follow(&desk.open);
+        desk.follow();
         assert_eq!(desk.clock_after_a_while(), Some("headphones"));
         assert_eq!(
             desk.is_there(),
@@ -291,7 +446,7 @@ mod tests {
         let mut desk = Desk::new();
         desk.open[1].clock.lose();
 
-        desk.picker.follow(&desk.open);
+        desk.follow();
         assert_eq!(desk.is_there(), there(&["speakers", "microphone"]));
 
         desk.pick("host:headphones");
@@ -306,8 +461,60 @@ mod tests {
         );
 
         desk.open[1].clock.attach();
-        desk.picker.follow(&desk.open);
+        desk.follow();
         assert_eq!(desk.clock_after_a_while(), Some("headphones"));
+    }
+
+    #[test]
+    fn a_picked_device_that_closed_is_plugged_in_while_the_host_lists_it() {
+        let mut desk = Desk::new();
+        desk.hears(Some("headphones"), Duration::ZERO);
+        desk.pick("host:headphones");
+
+        desk.open.remove(1);
+        desk.follow();
+        let is_closed = desk.is_plugged_in("headphones");
+        desk.hears(None, Duration::ZERO);
+        desk.follow();
+
+        assert!(is_closed);
+        assert!(!desk.is_plugged_in("headphones"));
+    }
+
+    #[test]
+    fn a_list_from_before_the_loss_does_not_say_that_a_device_is_still_there() {
+        for closes_at_once in [false, true] {
+            let mut desk = Desk::new();
+            desk.hears(Some("headphones"), Duration::ZERO);
+            desk.pick("host:headphones");
+
+            let lost = desk.open[1].clock.clone();
+            lost.lose();
+            if closes_at_once {
+                desk.picker.lose("host:headphones");
+            } else {
+                desk.follow();
+                assert!(!desk.is_plugged_in("headphones"), "the stream is open");
+            }
+            desk.open.remove(1);
+            desk.follow();
+            let before_the_answer = desk.is_plugged_in("headphones");
+            desk.hears(Some("headphones"), Duration::from_secs(1));
+            desk.follow();
+
+            assert!(!before_the_answer);
+            assert!(desk.is_plugged_in("headphones"), "it is back");
+        }
+    }
+
+    #[test]
+    fn a_pick_that_was_never_there_has_the_name_from_the_list() {
+        let mut desk = Desk::new();
+        desk.hears(Some("Headset"), Duration::ZERO);
+
+        desk.pick("host:headset");
+
+        assert!(desk.is_plugged_in("Headset"));
     }
 
     #[test]
@@ -324,6 +531,7 @@ mod tests {
                 "name": "host:never there",
                 "isInput": false,
                 "isThere": false,
+                "isPluggedIn": false,
             })
         );
         desk.pick(TIMER_CLOCK);

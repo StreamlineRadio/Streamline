@@ -4,24 +4,53 @@
 </script>
 
 <script lang="ts">
-	import { LocalOutput } from '@streamline/module-local-output';
+	import {
+		AUDIO_DEVICES_INTERFACE,
+		LOCAL_OUTPUT_INTERFACE,
+		LocalOutput,
+		readLocalOutputState,
+		readOutputDevices,
+		readPickFailure,
+		type PickFailure
+	} from '@streamline/module-local-output';
 	import { commands } from '../lib/bindings';
-	import type { LocalOutputWindows } from './local-output-windows.svelte';
+	import type { HostStore } from '../lib/store.svelte';
 
-	/** `windows` is the same object in every Local Output window, so they all show the same. */
-	let { windows }: { windows: LocalOutputWindows } = $props();
+	/** `windowId` is also the instance of its output in the store. */
+	let { windowId, store }: { windowId: string; store: HostStore } = $props();
+
+	let pickFailure = $state<PickFailure | null>(null);
+
+	/** `undefined` while the app has no audio engine. */
+	const output = $derived(readLocalOutputState(store.state(windowId, LOCAL_OUTPUT_INTERFACE)));
+	const devices = $derived(
+		readOutputDevices(store.state('audio-devices', AUDIO_DEVICES_INTERFACE))
+	);
+	const deviceId = $derived(output?.deviceId);
+	const status = $derived(output?.status);
+
+	// After a device change, an earlier failure is no longer the news. A new volume is no such change.
+	$effect(() => {
+		void status;
+		void deviceId;
+		pickFailure = null;
+	});
+
+	/** Rejects when the device did not open. */
+	function pick(pickedId: string) {
+		pickFailure = null;
+		return commands.outputSelect(windowId, pickedId).catch((err) => {
+			console.warn('the output device did not open', err);
+			pickFailure = readPickFailure(err);
+			throw err;
+		});
+	}
 
 	function setVolume(volume: number) {
 		commands
-			.outputSetVolume(volume)
+			.outputSetVolume(windowId, volume)
 			.catch((err) => console.warn('cannot set the output volume', err));
 	}
 </script>
 
-<LocalOutput
-	output={windows.output}
-	devices={windows.devices}
-	pickFailure={windows.pickFailure}
-	onpick={(deviceId) => windows.pick(deviceId)}
-	onvolume={setVolume}
-/>
+<LocalOutput {output} {devices} {pickFailure} onpick={pick} onvolume={setVolume} />

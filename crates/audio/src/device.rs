@@ -28,9 +28,11 @@ use crate::realtime::build_output_stream;
 use crate::xruns::XrunCounters;
 use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
 
-/// The ring holds this many frames, unless the device takes a lot at once. SPK-02 saw callbacks of up to 2048 frames (PipeWire's largest
-/// quantum), so the ring holds four of those.
-pub(crate) const RING_FRAMES: usize = 8192;
+/// The most frames that a clock device takes at once, so that the engine renders that much at once
+/// for every other device too. An ALSA codec does (ADR 0003).
+const MOST_CLOCK_FRAMES: usize = 8192;
+/// The ring holds this many frames, unless the device takes or brings a lot at once itself.
+pub(crate) const RING_FRAMES: usize = 16_384;
 /// A new ring starts with this much silence, so the first callbacks find something to copy. The
 /// engine only renders replacements for what the device takes once it follows the device clock.
 const PRIMED_FRAMES: usize = 4 * BLOCK_FRAMES;
@@ -80,6 +82,9 @@ pub enum DeviceError {
     PermissionDenied,
     #[error("could not open the device: {0}")]
     Open(#[source] cpal::Error),
+    /// The host or its driver panicked.
+    #[error("the audio host crashed")]
+    HostCrashed,
 }
 
 /// The chosen host wasn't available, so the device opened on the next host in cpal's order.
@@ -240,7 +245,20 @@ pub struct FoundOutput {
     host_fallback: Option<HostFallback>,
 }
 
-#[cfg(all(test, debug_assertions))]
+impl FoundOutput {
+    /// As `list_devices` has it. `None` when the host can't give it.
+    pub fn device_id(&self) -> Option<String> {
+        let plugged = self.device.plugged.as_ref()?;
+        Some(plugged.id.to_string())
+    }
+
+    /// `None` when it is on the chosen host.
+    pub fn host_fallback(&self) -> Option<HostFallback> {
+        self.host_fallback
+    }
+}
+
+#[cfg(all(any(test, feature = "test-hooks"), debug_assertions))]
 impl From<cpal::Device> for FoundOutput {
     fn from(device: cpal::Device) -> Self {
         Self {
@@ -313,8 +331,7 @@ pub fn find_default_on_host_of(backend: Backend, device_id: &str) -> Option<Foun
 }
 
 /// The config closest to the engine's: two channels before more, then f32 before the integer
-/// formats. Devices with fewer than two channels or without 48 kHz have none: a raw device
-/// without 48 kHz waits for the v2 resampler (AUD-09b).
+/// formats. Devices with fewer than two channels or without 48 kHz have none.
 fn choose_config(
     ranges: impl Iterator<Item = SupportedStreamConfigRange>,
 ) -> Option<SupportedStreamConfigRange> {
@@ -378,7 +395,8 @@ pub(crate) fn open_error(err: cpal::Error) -> DeviceError {
 /// How many frames the ring of a device holds that takes or brings `callback_frames` at once.
 pub(crate) fn ring_frames(sample_rate: u32, callback_frames: usize) -> usize {
     let times_the_engine_rate = sample_rate.div_ceil(SAMPLE_RATE) as usize;
-    let needed_frames = callback_frames + times_the_engine_rate * MOST_WAITING_FRAMES;
+    let waiting_frames = MOST_WAITING_FRAMES + MOST_CLOCK_FRAMES;
+    let needed_frames = callback_frames + times_the_engine_rate * waiting_frames;
     needed_frames.max(times_the_engine_rate * RING_FRAMES)
 }
 
@@ -492,8 +510,9 @@ impl OutputCallback {
     fn fill<T: Sample + FromSample<f32>>(&mut self, output: &mut [T]) {
         // Hosts call back before `play()`, and a stream that is closing may still call back. Until
         // `DeviceOutput` says this stream is the one the clock follows, it plays silence and
-        // leaves the ring, the clock and the xrun counts alone.
-        if !self.live.load(Ordering::Acquire) {
+        // leaves the ring, the clock and the xrun counts alone. So does a stream whose device is
+        // gone: PipeWire calls it for as long as another device plays.
+        if !self.live.load(Ordering::Acquire) || self.clock.is_gone() {
             output.fill(T::EQUILIBRIUM);
             return;
         }
@@ -670,6 +689,12 @@ impl PreparedOutput {
     }
 }
 
+/// A device that plays nothing any more. Dropping it closes the device. That can wait for ever on a
+/// sound server that hangs, and until then the device can't open again.
+pub struct ClosingOutput {
+    _open_stream: OpenStream,
+}
+
 /// The open output device, and the engine clock while it is open. Dropping it closes the device
 /// and hands the clock back to the timer without counting a loss.
 pub struct DeviceOutput {
@@ -781,12 +806,23 @@ impl DeviceOutput {
         self.device_name = prepared.device_name;
     }
 
+    /// Closes the device, which waits on the audio host.
     pub fn close(&mut self) {
-        if let Some(open_stream) = self.stream.take() {
-            open_stream.live.store(false, Ordering::Release);
-            drop(open_stream);
-            self.clock.detach();
+        drop(self.release());
+    }
+
+    /// Stops the device at once, without waiting for the audio host. What it returns has yet to close
+    /// it.
+    pub(crate) fn release(&mut self) -> Option<ClosingOutput> {
+        let open_stream = self.stream.take()?;
+        open_stream.live.store(false, Ordering::Release);
+        if let Some(open) = &open_stream.open {
+            open.stop();
         }
+        self.clock.detach();
+        Some(ClosingOutput {
+            _open_stream: open_stream,
+        })
     }
 
     /// The buffer size the host accepted, or `None` when it runs on the host default.
@@ -1685,6 +1721,21 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_is_gone_and_still_calls_back_plays_silence_and_counts_no_underrun() {
+        // PipeWire calls a stream without a device for as long as another device plays.
+        let (mut writer, mut callback) = callback(2, 0);
+        writer.push(&block_of(0.5, 0.5));
+        callback.clock.lose();
+        let mut output = [1.0_f32; 2 * BLOCK_FRAMES];
+
+        callback.fill(&mut output);
+        callback.fill(&mut [0.0_f32; 2 * BLOCK_FRAMES]);
+
+        assert!(output.iter().all(|sample| *sample == 0.0));
+        assert_eq!(callback.xruns.device_underruns(), 0);
+    }
+
+    #[test]
     fn a_callback_before_the_stream_is_live_plays_silence_and_touches_nothing() {
         // PulseAudio calls back once before play(). The old device still owns the clock then.
         let (mut writer, mut callback) = callback(2, 0);
@@ -1749,7 +1800,11 @@ mod tests {
         for (name, frames, ring_frames) in [
             ("takes a block", BLOCK_FRAMES, RING_FRAMES),
             ("takes the most of PipeWire", 2_048, RING_FRAMES),
-            ("takes what a codec does", 8_192, 8_192 + 18 * BLOCK_FRAMES),
+            (
+                "takes what a codec does",
+                8_192,
+                2 * 8_192 + 18 * BLOCK_FRAMES,
+            ),
         ] {
             let (mut output, clock) = device_output();
             let device = silent_device_of(name, frames);

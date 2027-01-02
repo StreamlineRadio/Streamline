@@ -263,10 +263,6 @@ fn main() {
     let running_engine = audio::start(
         Backend::from_env(),
         settings.audio_host().expect("the settings load"),
-        settings
-            .audio_output_device()
-            .expect("the settings load")
-            .as_deref(),
         &store,
         &toasts,
         &health,
@@ -279,10 +275,10 @@ fn main() {
     let audio_engine = running_engine.as_deref().cloned();
     stop_audio_at_quit(&lifecycle, running_engine);
     if let Some(audio_engine) = &audio_engine {
-        audio::follow_output(
-            &lifecycle,
+        audio::follow_outputs(
             audio_engine,
-            Arc::clone(&settings),
+            &settings,
+            Arc::clone(&device_watch),
             runtime.handle(),
         );
     }
@@ -593,12 +589,14 @@ fn dev_inspect_hooks(
             audio_engine
                 .as_ref()
                 .ok_or("the app runs without an audio engine")?
+                .outputs()
                 .drop_device(device_id)
         })),
         open_fake_device: Some(Box::new(move |device_id| {
             fake_device_engine
                 .as_ref()
                 .ok_or("the app runs without an audio engine")?
+                .outputs()
                 .open_fake_device(device_id)
         })),
         slow_sink: Some(Box::new(move |kbps| {

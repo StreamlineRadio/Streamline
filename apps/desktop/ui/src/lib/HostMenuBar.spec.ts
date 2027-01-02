@@ -19,8 +19,10 @@ vi.mock('./bindings', () => ({
 	commands: { audioHosts, openHelpLink, openLogsFolder, pluginInstallPick, settingsSet }
 }));
 
-const SPEAKERS = { id: 'host:speakers', name: 'Speakers', isInput: false, isThere: true };
-const HEADSET = { id: 'host:headset', name: 'Headset', isInput: false, isThere: true };
+const OPEN = { isInput: false, isThere: true, isPluggedIn: true };
+const SPEAKERS = { id: 'host:speakers', name: 'Speakers', ...OPEN };
+const HEADSET = { id: 'host:headset', name: 'Headset', ...OPEN };
+const GONE = { isThere: false, isPluggedIn: false };
 
 const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => ({
 	audioClock: 'auto',
@@ -835,13 +837,15 @@ describe('HostMenuBar', () => {
 			await openClock();
 
 			expect(
-				within(submenu()).getByText(/While the clock you picked is missing, the timer takes over/)
+				within(submenu()).getByText(
+					/While the clock you picked is missing or not in use, the timer takes over/
+				)
 			).toBeInTheDocument();
 		});
 
 		it('says of a device that records that it is an input, and of the stored one that it is missing', async () => {
 			const microphone = { ...HEADSET, id: 'host:microphone', isInput: true };
-			const missing = { ...microphone, id: 'host:gone', name: 'Interface', isThere: false };
+			const missing = { ...microphone, id: 'host:gone', name: 'Interface', ...GONE };
 			render(
 				HostMenuBar,
 				props({ audioClock: 'host:gone', clockDevices: [HEADSET, microphone, missing] })
@@ -857,6 +861,16 @@ describe('HostMenuBar', () => {
 				'Interface (input) (missing)'
 			]);
 			expect(radio('Interface (input) (missing)')).toBeChecked();
+		});
+
+		it('says of the stored device that it is not in use while it is plugged in', async () => {
+			const unused = { ...HEADSET, isThere: false };
+			render(HostMenuBar, props({ audioClock: HEADSET.id, clockDevices: [SPEAKERS, unused] }));
+
+			await openClock();
+
+			expect(radioTexts()).toEqual(['Auto', 'Timer', 'Speakers', 'Headset (not in use)']);
+			expect(radio('Headset (not in use)')).toBeChecked();
 		});
 
 		it.each([
@@ -910,8 +924,9 @@ describe('HostMenuBar', () => {
 
 		it('speaks Dutch on a Dutch system', async () => {
 			vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['nl-NL']);
-			const missing = { ...HEADSET, isInput: true, isThere: false };
-			render(HostMenuBar, props({ clockDevices: [missing] }));
+			const missing = { ...HEADSET, isInput: true, ...GONE };
+			const unused = { ...missing, id: 'host:unused', isPluggedIn: true };
+			render(HostMenuBar, props({ clockDevices: [missing, unused] }));
 
 			await fireEvent.click(title('Instellingen'));
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Audioklok' }));
@@ -920,7 +935,12 @@ describe('HostMenuBar', () => {
 				within(screen.getByRole('menu', { name: 'Audioklok' }))
 					.getAllByRole('menuitemradio')
 					.map((entry) => entry.textContent?.trim())
-			).toEqual(['Automatisch', 'Timer', 'Headset (invoer) (ontbreekt)']);
+			).toEqual([
+				'Automatisch',
+				'Timer',
+				'Headset (invoer) (ontbreekt)',
+				'Headset (invoer) (niet in gebruik)'
+			]);
 		});
 	});
 

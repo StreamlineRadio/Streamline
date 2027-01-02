@@ -22,6 +22,10 @@ describe('readLocalOutputState', () => {
 		});
 	});
 
+	it.each(['opening', 'open', 'missing', 'none'])('reads the status %s', (status) => {
+		expect(readLocalOutputState({ status })?.status).toBe(status);
+	});
+
 	it('reads fields that are missing or of the wrong type as no device at full volume', () => {
 		expect(readLocalOutputState({ deviceId: 3, status: 'gone', volume: 'loud' })).toEqual({
 			deviceId: null,
@@ -58,7 +62,13 @@ describe('readOutputDevices', () => {
 
 describe('readPickFailure', () => {
 	it('reads the kind of the error the host gave', () => {
-		for (const kind of ['noEngine', 'notFound', 'unsupported', 'failed', 'notSaved'] as const) {
+		for (const kind of [
+			'noEngine',
+			'notFound',
+			'unsupported',
+			'failed',
+			'tooManyDevices'
+		] as const) {
 			expect(readPickFailure({ kind, message: 'why' })).toBe(kind);
 		}
 	});

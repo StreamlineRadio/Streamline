@@ -18,7 +18,7 @@
 //! | `stall_main_thread` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the main thread together |
 //! | `stall_db_writer` | `{ms}` | null, at once. At most `MAX_STALL_MS`, for all the stalls queued on the DB writer together |
 //! | `drop_device` | `{id}` | null: needs `Hooks::drop_device` |
-//! | `open_fake_device` | `{id}` | null: needs `Hooks::open_fake_device`. On the null backend, the Local Output shows `id` as its open device. Nothing plays on it |
+//! | `open_fake_device` | `{id}` | null: needs `Hooks::open_fake_device`. On the null backend, the first Local Output shows `id` as its open device. Nothing plays on it |
 //! | `slow_sink` | `{kbps}` | null: needs `Hooks::slow_sink`. `null` lifts the limit |
 //! | `drag_files` | `{paths, x, y}` | null: needs `Hooks::drag_files`. The user drags the paths over the main window, at `x`, `y` in CSS pixels of it |
 //! | `drop_files` | `{paths, at}` | null: needs `Hooks::drop_files`. The app takes the paths as files the user dropped on a window. With `at`, `{x, y, shift}` in CSS pixels of the main window (no `shift` is no Shift), the webview hears of a drop there; without it, of none |

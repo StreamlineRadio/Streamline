@@ -86,9 +86,12 @@
 	 */
 	let offeredClocks = $state.raw<ClockDevice[]>([]);
 
-	function clockLabel({ name, isInput, isThere }: ClockDevice) {
+	function clockLabel({ name, isInput, isThere, isPluggedIn }: ClockDevice) {
 		const device = isInput ? m.settings_audio_clock_input({ device: name }) : name;
-		return isThere ? device : m.settings_audio_clock_missing({ device });
+		if (isThere) return device;
+		return isPluggedIn
+			? m.settings_audio_clock_not_in_use({ device })
+			: m.settings_audio_clock_missing({ device });
 	}
 
 	const clocks = $derived([

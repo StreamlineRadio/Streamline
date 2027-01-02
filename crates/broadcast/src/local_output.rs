@@ -1,11 +1,9 @@
-//! The Local Output (OUT-01): the device the engine's out plays on, which is also the engine's clock
-//! unless the user picked another one (see `clock`). Its state is the `local-output` instance of `streamline:local-output@1`, which
-//! every Local Output window shows: Inc 1 has one output. The functions here pick the device and set
-//! the volume.
+//! What a Local Output window shows (OUT-01): the device that it plays the engine's out on, whether
+//! that is there, and its volume. Each window has an instance of `streamline:local-output@1`, under its
+//! own id. `outputs` has the devices themselves.
 
 use std::mem;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -13,38 +11,83 @@ use serde_json::{Value, json};
 use specta::Type;
 use streamline_audio::clock::ClockState;
 use streamline_audio::device::DeviceError;
-use streamline_audio::sink::{OutputVolume, SinkError};
-use streamline_core::lifecycle::ShutdownStage;
-use streamline_core::settings::{Settings, SettingsError};
+use streamline_audio::sink::SinkError;
 use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::toasts::{Toast, ToastId, Toasts};
 
-use crate::audio::AudioEngine;
-
 pub const INTERFACE: &str = "streamline:local-output@1";
-pub const INSTANCE: &str = "local-output";
-/// Like the setting that stores it.
-const MAX_DEVICE_ID_LENGTH: usize = 256;
 /// A device that is gone is first looked for this long after, and then twice as long after every
 /// look, up to `LAST_RETRY`.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10);
-/// The volume is stored at quit in the last stage before the DB writer's.
-pub const QUIT_STAGE: ShutdownStage = ShutdownStage::Modules;
+
+/// The toasts of all windows. Two windows that have the same to say share a toast.
+#[derive(Clone)]
+pub(crate) struct OutputToasts {
+    toasts: Arc<Toasts>,
+    open: Arc<Mutex<Vec<Weak<OutputToast>>>>,
+}
+
+/// Open for as long as a window holds it.
+struct OutputToast {
+    toasts: Arc<Toasts>,
+    toast: Toast,
+    id: ToastId,
+}
+
+impl Drop for OutputToast {
+    fn drop(&mut self) {
+        self.toasts.close(self.id, false);
+    }
+}
+
+impl OutputToasts {
+    pub(crate) fn new(toasts: Arc<Toasts>) -> Self {
+        Self {
+            toasts,
+            open: Arc::default(),
+        }
+    }
+
+    /// One that closes by itself.
+    pub(crate) fn raise(&self, toast: Toast) {
+        self.toasts.raise(toast);
+    }
+
+    fn hold(&self, toast: Toast) -> Arc<OutputToast> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|other| other.strong_count() > 0);
+        let same = open.iter().filter_map(Weak::upgrade);
+        if let Some(same) = same.into_iter().find(|other| other.toast == toast) {
+            return same;
+        }
+        let raised = Arc::new(OutputToast {
+            toasts: Arc::clone(&self.toasts),
+            id: self.toasts.raise(toast.clone()),
+            toast,
+        });
+        open.push(Arc::downgrade(&raised));
+        raised
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
+    /// A new window waits for its device to open.
+    Opening,
     /// The device is open and plays.
     Open,
-    /// The device stopped playing, or the chosen one didn't open. The engine runs on the timer.
+    /// The device stopped playing, or the chosen one didn't open.
     Missing,
-    /// No device is open and none was asked for: the null backend, or no device at all.
+    /// No device is open and none was asked for: the user has to pick one, there is no device at all,
+    /// or the null backend runs.
     None,
 }
 
 impl Status {
     fn as_str(self) -> &'static str {
         match self {
+            Status::Opening => "opening",
             Status::Open => "open",
             Status::Missing => "missing",
             Status::None => "none",
@@ -52,21 +95,21 @@ impl Status {
     }
 }
 
-/// What the store shows of the output. The engine keeps it with its output, so a device change
-/// and a look at the clock never cross.
-pub struct LocalOutput {
+/// What the store shows of one window. It goes when this is dropped.
+pub(crate) struct LocalOutput {
     store: Arc<Store>,
-    toasts: Arc<Toasts>,
+    toasts: OutputToasts,
+    window_id: String,
     status: Status,
     device_id: Option<String>,
     device_name: Option<String>,
     /// The device went missing while it played, so it plays again when it calls back again.
     lost_while_open: bool,
-    /// The toast that says nothing plays on this computer, open until a device plays.
-    toast: Option<ToastId>,
+    /// The toast that says why the window doesn't play, open until a device plays.
+    toast: Option<Arc<OutputToast>>,
     /// The toast that says a host change failed and the output stays on its device, open until
     /// that device is gone or another one opens.
-    host_change_toast: Option<ToastId>,
+    host_change_toast: Option<Arc<OutputToast>>,
     volume: f32,
     /// When to look for a device again, while none plays.
     retry: Option<Retry>,
@@ -90,89 +133,117 @@ impl Retry {
     }
 }
 
+impl Drop for LocalOutput {
+    fn drop(&mut self) {
+        self.store.remove(&self.window_id, INTERFACE);
+    }
+}
+
+pub(crate) fn register_interface(store: &Store) {
+    store.register_interface(
+        INTERFACE,
+        InterfaceSchema::new()
+            .field("deviceId", FieldType::String)
+            .field("deviceName", FieldType::String)
+            .field("status", FieldType::String)
+            .field("volume", FieldType::Number),
+    );
+}
+
 impl LocalOutput {
-    /// Registers the interface and publishes an output with no device, at full volume.
-    pub fn new(store: Arc<Store>, toasts: Arc<Toasts>) -> Self {
-        store.register_interface(
-            INTERFACE,
-            InterfaceSchema::new()
-                .field("deviceId", FieldType::String)
-                .field("deviceName", FieldType::String)
-                .field("status", FieldType::String)
-                .field("volume", FieldType::Number),
-        );
+    /// A window with no device. `register_interface` goes before it.
+    pub(crate) fn new(
+        store: Arc<Store>,
+        toasts: OutputToasts,
+        window_id: String,
+        volume: f32,
+    ) -> Self {
         let local_output = Self {
             store,
             toasts,
+            window_id,
             status: Status::None,
             device_id: None,
             device_name: None,
             lost_while_open: false,
             toast: None,
             host_change_toast: None,
-            volume: 1.0,
+            volume,
             retry: None,
         };
         local_output.publish();
         local_output
     }
 
-    /// The output plays on this device.
-    pub fn opened(&mut self, device_id: &str, device_name: &str) {
-        self.status = Status::Open;
-        self.device_id = Some(device_id.to_owned());
-        self.device_name = Some(device_name.to_owned());
+    fn show(&mut self, status: Status, device_id: Option<&str>, device_name: Option<&str>) {
+        self.status = status;
+        self.device_id = device_id.map(str::to_owned);
+        self.device_name = device_name.map(str::to_owned);
         self.lost_while_open = false;
+        self.toast = None;
+        self.host_change_toast = None;
         self.retry = None;
-        self.close_toast();
-        self.close_host_change_toast();
         self.publish();
+    }
+
+    /// The window is new, and this device opens for it, or the default one for `None`.
+    pub(crate) fn opens(&mut self, device_id: Option<&str>) {
+        self.show(Status::Opening, device_id, None);
+    }
+
+    /// The window plays on this device.
+    pub(crate) fn opened(&mut self, device_id: &str, device_name: &str) {
+        self.show(Status::Open, Some(device_id), Some(device_name));
+    }
+
+    /// The window plays on nothing until the user picks a device.
+    pub(crate) fn waits_for_a_pick(&mut self) {
+        self.show(Status::None, None, None);
+    }
+
+    /// Whether it waits for a pick: it plays nothing, and looks for nothing to play on.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.status == Status::None && self.retry.is_none()
     }
 
     /// The output didn't open on the new host and stays on its device: `toast` says so. A newer
     /// one replaces it.
-    pub fn host_change_failed(&mut self, toast: Toast) {
-        self.close_host_change_toast();
-        self.host_change_toast = Some(self.toasts.raise(toast));
+    pub(crate) fn host_change_failed(&mut self, toast: Toast) {
+        self.host_change_toast = None;
+        self.host_change_toast = Some(self.toasts.hold(toast));
     }
 
     /// The output didn't open on `device_id`, or on the host's default device for `None`, and
     /// `toast` says why. It stays open until a device plays. The device is looked for from 1 s
     /// after `look_from`, or not at all for `None`.
-    pub fn not_opened(
+    pub(crate) fn not_opened(
         &mut self,
         device_id: Option<&str>,
         toast: Toast,
         look_from: Option<Instant>,
     ) {
-        self.status = if device_id.is_some() {
+        let status = if device_id.is_some() {
             Status::Missing
         } else {
             Status::None
         };
-        self.device_id = device_id.map(str::to_owned);
-        self.device_name = None;
-        self.lost_while_open = false;
-        self.retry = None;
+        self.show(status, device_id, None);
+        self.toast = Some(self.toasts.hold(toast));
         if let Some(now) = look_from {
             self.retry_from(now);
         }
-        self.close_toast();
-        self.close_host_change_toast();
-        self.toast = Some(self.toasts.raise(toast));
-        self.publish();
     }
 
     /// Follows the clock: a device that is lost goes missing, with a toast, and one that calls
     /// back again after a stall plays again. A device that is gone stays lost until a device
     /// opens, and it is looked for from 1 s after `now`. A stalled one is looked at right away,
     /// to see whether it is still there. See `retry_due`.
-    pub fn check(&mut self, clock: &ClockState, now: Instant) {
+    pub(crate) fn check(&mut self, clock: &ClockState, now: Instant) {
         match (self.status, clock.is_lost()) {
             (Status::Open, true) => {
                 self.status = Status::Missing;
                 self.lost_while_open = true;
-                self.close_host_change_toast();
+                self.host_change_toast = None;
                 self.raise_missing_toast();
                 self.publish();
             }
@@ -180,7 +251,7 @@ impl LocalOutput {
                 self.status = Status::Open;
                 self.lost_while_open = false;
                 self.retry = None;
-                self.close_toast();
+                self.toast = None;
                 self.publish();
             }
             _ => {}
@@ -195,43 +266,37 @@ impl LocalOutput {
     }
 
     /// There is no device at `now`, so the looks for one start.
-    pub fn retry_from(&mut self, now: Instant) {
+    pub(crate) fn retry_from(&mut self, now: Instant) {
         self.retry = Some(Retry::new(now + FIRST_RETRY));
     }
 
     /// Whether to look for a device at `now`, for the one in `device_id` that went missing.
-    pub fn retry_due(&self, now: Instant) -> bool {
+    pub(crate) fn retry_due(&self, now: Instant) -> bool {
         self.retry.is_some_and(|retry| retry.at <= now)
     }
 
     /// Whether a device plays, or has only stalled.
-    pub fn has_device(&self, clock: &ClockState) -> bool {
+    pub(crate) fn has_device(&self, clock: &ClockState) -> bool {
         (self.status == Status::Open || self.lost_while_open) && !clock.is_gone()
     }
 
     /// Whether the device that played has only stalled, so it can call back again.
-    pub fn is_stalled(&self, clock: &ClockState) -> bool {
+    pub(crate) fn is_stalled(&self, clock: &ClockState) -> bool {
         self.lost_while_open && !clock.is_gone()
     }
 
     /// Whether a device plays now. A missing one doesn't.
-    pub fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         self.status == Status::Open
     }
 
     /// The device that plays, or that is missing.
-    pub fn device_id(&self) -> Option<&str> {
+    pub(crate) fn device_id(&self) -> Option<&str> {
         self.device_id.as_deref()
     }
 
-    /// Whether the output is still missing this device, or any device for `None`: none opened
-    /// since.
-    pub fn waits_for(&self, device_id: Option<&str>) -> bool {
-        self.retry.is_some() && self.device_id() == device_id
-    }
-
     /// Nothing changed at `now`: the next look waits twice as long, up to `LAST_RETRY`.
-    pub fn retry_later(&mut self, now: Instant) {
+    pub(crate) fn retry_later(&mut self, now: Instant) {
         if let Some(retry) = &mut self.retry {
             retry.wait = (retry.wait * 2).min(LAST_RETRY);
             retry.at = now + retry.wait;
@@ -240,18 +305,19 @@ impl LocalOutput {
 
     /// A device was there but did not open. Whether that is the first time since the looks
     /// started, so that it is logged once and not at every look.
-    pub fn first_failure(&mut self) -> bool {
+    pub(crate) fn first_failure(&mut self) -> bool {
         self.retry
             .as_mut()
             .is_some_and(|retry| !mem::replace(&mut retry.has_failed, true))
     }
 
-    /// Publishes the volume when it changed.
-    pub fn show_volume(&mut self, volume: f32) {
-        if volume != self.volume {
-            self.volume = volume;
-            self.publish();
-        }
+    pub(crate) fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub(crate) fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
+        self.publish();
     }
 
     fn raise_missing_toast(&mut self) {
@@ -262,24 +328,11 @@ impl LocalOutput {
             .unwrap_or_default();
         tracing::warn!(
             device,
-            "the output device is missing, the engine runs on the timer"
+            window_id = self.window_id,
+            "the output device is missing"
         );
-        self.toast = Some(
-            self.toasts
-                .raise(Toast::warning("output_device_missing").param("device", device)),
-        );
-    }
-
-    fn close_toast(&mut self) {
-        if let Some(toast_id) = self.toast.take() {
-            self.toasts.close(toast_id, false);
-        }
-    }
-
-    fn close_host_change_toast(&mut self) {
-        if let Some(toast_id) = self.host_change_toast.take() {
-            self.toasts.close(toast_id, false);
-        }
+        let toast = Toast::warning("output_device_missing").param("device", device);
+        self.toast = Some(self.toasts.hold(toast));
     }
 
     fn publish(&self) {
@@ -293,78 +346,8 @@ impl LocalOutput {
             unreachable!("a JSON object")
         };
         self.store
-            .publish(INSTANCE, INTERFACE, fields)
+            .publish(&self.window_id, INTERFACE, fields)
             .expect("the local output interface is registered with every field");
-    }
-}
-
-/// Stores the volume of the output, for the output watcher and at quit.
-pub struct VolumeStore {
-    volume: OutputVolume,
-    settings: Arc<Settings>,
-    /// Held from reading the volume until it is stored, so the newest one is stored last.
-    storing: Mutex<()>,
-}
-
-impl VolumeStore {
-    pub fn new(volume: OutputVolume, settings: Arc<Settings>) -> Self {
-        Self {
-            volume,
-            settings,
-            storing: Mutex::new(()),
-        }
-    }
-
-    /// Stores the volume the output has now, unless it is stored already, and returns it. Blocks
-    /// on the DB writer, and never on an audio host.
-    pub fn store(&self) -> Result<f32, SettingsError> {
-        let _storing = self.storing.lock().unwrap_or_else(PoisonError::into_inner);
-        let volume = self.volume.get();
-        if volume != self.settings.audio_output_volume()? {
-            self.settings.set_output_volume(volume)?;
-        }
-        Ok(volume)
-    }
-
-    /// Stores the volume at quit. A full writer queue refuses it, so this tries again for as
-    /// long as the stage lasts.
-    pub fn flush(&self) {
-        let deadline = Instant::now() + QUIT_STAGE.timeout();
-        while let Err(err) = self.store() {
-            if Instant::now() >= deadline {
-                return tracing::warn!(%err, "the output volume was not stored at quit");
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-/// Whether to store the volume: it stayed put for a look and isn't stored yet. A drag of the
-/// slider is stored once, when it ends.
-pub struct VolumeToStore {
-    seen: f32,
-    stored: f32,
-}
-
-impl VolumeToStore {
-    pub fn new(stored: f32) -> Self {
-        Self {
-            seen: stored,
-            stored,
-        }
-    }
-
-    /// Whether to store after a look that found `volume`. Every look says so until `stored` gets
-    /// the volume, so a write that failed is tried again.
-    pub fn after(&mut self, volume: f32) -> bool {
-        let stayed_put = volume == self.seen;
-        self.seen = volume;
-        stayed_put && volume != self.stored
-    }
-
-    /// The database has this volume.
-    pub fn stored(&mut self, volume: f32) {
-        self.stored = volume;
     }
 }
 
@@ -385,11 +368,8 @@ pub enum OutputError {
     Failed {
         message: String,
     },
-    /// The output plays on the device, but the choice wasn't stored, so the next start doesn't
-    /// open it.
-    NotSaved {
-        message: String,
-    },
+    /// The engine plays on as many devices as it can already.
+    TooManyDevices,
     Invalid {
         message: String,
     },
@@ -403,6 +383,7 @@ impl From<SinkError> for OutputError {
             }
             SinkError::Device(DeviceError::NoSupportedConfig) => OutputError::Unsupported,
             SinkError::EngineStopped => OutputError::NoEngine,
+            SinkError::TooManyDevices => OutputError::TooManyDevices,
             other => OutputError::Failed {
                 message: other.to_string(),
             },
@@ -410,66 +391,16 @@ impl From<SinkError> for OutputError {
     }
 }
 
-/// Held from opening a picked device until it is stored, so two quick picks are stored in the
-/// order they opened.
-static OUTPUT_PICK: Mutex<()> = Mutex::new(());
-
-/// Plays the output on the device with this id, from the list in the store, and makes it the clock.
-/// The next start opens it again. When it doesn't open, the output stays as it was. It waits on
-/// the audio host.
-pub fn pick_device(
-    audio_engine: &AudioEngine,
-    settings: &Settings,
-    device_id: &str,
-) -> Result<(), OutputError> {
-    if device_id.is_empty() || device_id.chars().count() > MAX_DEVICE_ID_LENGTH {
-        return Err(OutputError::Invalid {
-            message: format!("a device id has 1 to {MAX_DEVICE_ID_LENGTH} characters"),
-        });
-    }
-    let _pick = OUTPUT_PICK.lock().unwrap_or_else(PoisonError::into_inner);
-    audio_engine.select_output(device_id).map_err(|err| {
-        tracing::warn!(%err, device = device_id, "the picked output device did not open");
-        OutputError::from(err)
-    })?;
-    settings
-        .set_output_device(device_id)
-        .map_err(|err| OutputError::NotSaved {
-            message: err.to_string(),
-        })
-}
-
-/// Linear gain, from 0 to 1. Only the device gets it: the encoders don't.
-pub fn set_volume(audio_engine: &AudioEngine, volume: f64) -> Result<(), OutputError> {
-    if !(0.0..=1.0).contains(&volume) {
-        return Err(OutputError::Invalid {
-            message: "the volume is from 0 to 1".to_owned(),
-        });
-    }
-    audio_engine.set_output_volume(volume as f32)
-}
-
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::sync::mpsc;
+mod tests {
     use std::thread;
-    use std::time::{Duration, Instant};
 
     use serde_json::Value;
     use streamline_audio::clock::EngineClock;
     use streamline_audio::engine::Clock;
-    use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
-    use streamline_core::settings::{SettingKey, SettingValue};
-    use streamline_core::store::{StoreEntry, StoreMessage};
-    use streamline_core::toasts;
-    use streamline_db::Writer;
-    use tempfile::TempDir;
-    use tokio::runtime::Runtime;
 
     use super::*;
-    use crate::audio::RunningEngine;
-    use crate::clock;
-    use crate::test_host::{null_engine, snapshot_entry};
+    use crate::test_host::{open_toasts, snapshot_entry};
 
     const FRAMES: u32 = 256;
 
@@ -488,39 +419,25 @@ pub(crate) mod tests {
 
     impl Host {
         fn local_output(&self) -> LocalOutput {
-            LocalOutput::new(Arc::clone(&self.store), Arc::clone(&self.toasts))
+            self.window("window-1", &OutputToasts::new(Arc::clone(&self.toasts)))
         }
 
-        fn entries(&self) -> Vec<StoreEntry> {
-            let messages = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap()
-                .block_on(self.store.subscribe(1).messages());
-            match messages.into_iter().next() {
-                Some(StoreMessage::Snapshot { entries, .. }) => entries,
-                other => panic!("expected a snapshot, got {other:?}"),
-            }
+        fn window(&self, window_id: &str, toasts: &OutputToasts) -> LocalOutput {
+            register_interface(&self.store);
+            let store = Arc::clone(&self.store);
+            LocalOutput::new(store, toasts.clone(), window_id.to_owned(), 1.0)
         }
 
         fn state(&self) -> Value {
-            output_state(&self.entries())
+            snapshot_entry(&self.store, "window-1", INTERFACE)
         }
 
         fn open_toasts(&self) -> Vec<Value> {
-            self.entries()
-                .into_iter()
-                .find(|entry| entry.interface == toasts::INTERFACE)
-                .and_then(|entry| entry.state["open"].as_array().cloned())
+            open_toasts(&self.store)
+                .as_array()
+                .cloned()
                 .unwrap_or_default()
         }
-    }
-
-    pub(crate) fn output_state(entries: &[StoreEntry]) -> Value {
-        entries
-            .iter()
-            .find(|entry| entry.instance == INSTANCE && entry.interface == INTERFACE)
-            .map(|entry| Value::Object(entry.state.clone()))
-            .expect("the local output is published")
     }
 
     /// A device that attached and has played a callback.
@@ -541,6 +458,26 @@ pub(crate) mod tests {
             host.state(),
             json!({"deviceId": null, "deviceName": null, "status": "none", "volume": 1.0})
         );
+    }
+
+    #[test]
+    fn a_new_window_shows_that_its_device_opens() {
+        let host = host();
+        let mut local_output = host.local_output();
+
+        local_output.opens(Some("pipewire:headphones"));
+
+        assert_eq!(
+            host.state(),
+            json!({
+                "deviceId": "pipewire:headphones",
+                "deviceName": null,
+                "status": "opening",
+                "volume": 1.0
+            })
+        );
+        assert!(!local_output.is_idle());
+        assert!(!local_output.is_open());
     }
 
     #[test]
@@ -762,7 +699,6 @@ pub(crate) mod tests {
         let lost_at = Instant::now();
         clock.lose();
         local_output.check(&clock, lost_at);
-        assert!(local_output.waits_for(Some("alsa:plughw:CARD=USB,DEV=0")));
 
         clock.attach();
         local_output.opened("alsa:plughw:CARD=USB,DEV=0", "USB headset");
@@ -771,7 +707,6 @@ pub(crate) mod tests {
         assert_eq!(host.state()["status"], "open");
         assert!(host.open_toasts().is_empty());
         assert!(!local_output.retry_due(lost_at + Duration::from_secs(60)));
-        assert!(!local_output.waits_for(Some("alsa:plughw:CARD=USB,DEV=0")));
     }
 
     #[test]
@@ -788,11 +723,9 @@ pub(crate) mod tests {
         local_output.check(&ClockState::new(), started_at);
         let looks = [999, 1000]
             .map(|millis| local_output.retry_due(started_at + Duration::from_millis(millis)));
-        let waits_for_any = local_output.waits_for(None);
         local_output.opened("pipewire:speakers", "Speakers");
 
         assert_eq!(looks, [false, true]);
-        assert!(waits_for_any);
         assert_eq!(host.state()["status"], "open");
         assert!(host.open_toasts().is_empty());
         assert!(!local_output.retry_due(started_at + Duration::from_secs(60)));
@@ -812,11 +745,9 @@ pub(crate) mod tests {
         local_output.check(&ClockState::new(), started_at);
         let looks = [999, 1000]
             .map(|millis| local_output.retry_due(started_at + Duration::from_millis(millis)));
-        let waits_for_it = local_output.waits_for(Some("pipewire:headphones"));
         local_output.opened("pipewire:headphones", "Headphones");
 
         assert_eq!(looks, [false, true]);
-        assert!(waits_for_it);
         assert_eq!(host.state()["status"], "open");
         assert!(host.open_toasts().is_empty());
         assert!(!local_output.retry_due(started_at + Duration::from_secs(60)));
@@ -853,8 +784,7 @@ pub(crate) mod tests {
 
         local_output.opened("pipewire:speakers", "Speakers");
 
-        assert!(!local_output.waits_for(Some("alsa:plughw:CARD=USB,DEV=0")));
-        assert!(!local_output.waits_for(Some("pipewire:speakers")));
+        assert!(!local_output.retry_due(Instant::now() + Duration::from_secs(60)));
     }
 
     #[test]
@@ -870,173 +800,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_volume_is_stored_once_it_stayed_put_for_a_look_so_a_drag_is_stored_once() {
-        let mut to_store = VolumeToStore::new(1.0);
-
-        let stored = [1.0, 0.8, 0.5, 0.5, 0.5, 0.3, 0.3, 1.0].map(|volume| {
-            let store = to_store.after(volume);
-            if store {
-                to_store.stored(volume);
-            }
-            store
-        });
-
-        assert_eq!(
-            stored,
-            [false, false, false, true, false, false, true, false]
-        );
-    }
-
-    /// An engine on the null backend, and the settings that keep its volume.
-    struct App {
-        audio_engine: RunningEngine,
-        store: Arc<Store>,
-        db_writer: Arc<Writer>,
-        settings: Arc<Settings>,
-        lifecycle: Lifecycle,
-        runtime: Runtime,
-        _dir: TempDir,
-    }
-
-    fn null_engine_app() -> App {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("streamline.db");
-        let store = Arc::new(Store::new(1));
-        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
-        let db_writer = Arc::new(Writer::spawn(streamline_db::open(&path).unwrap()));
-        let settings = Settings::open(
-            Arc::clone(&store),
-            Arc::clone(&db_writer),
-            streamline_db::open(&path).unwrap(),
-        );
-        App {
-            audio_engine: null_engine(&store, &toasts),
-            store,
-            db_writer,
-            settings: Arc::new(settings.unwrap()),
-            lifecycle: Lifecycle::new(),
-            runtime: Runtime::new().unwrap(),
-            _dir: dir,
-        }
-    }
-
-    impl App {
-        fn audio_engine(&self) -> Arc<AudioEngine> {
-            Arc::clone(&self.audio_engine)
+    fn windows_that_miss_the_same_device_share_a_warning_until_the_last_one_plays() {
+        let host = host();
+        let toasts = OutputToasts::new(Arc::clone(&host.toasts));
+        let clock = playing_clock();
+        let mut windows = ["window-1", "window-2"].map(|window_id| host.window(window_id, &toasts));
+        for window in &mut windows {
+            window.opened("pipewire:headphones", "Headphones");
         }
 
-        fn follow_output(&self) {
-            crate::audio::follow_output(
-                &self.lifecycle,
-                &self.audio_engine,
-                Arc::clone(&self.settings),
-                self.runtime.handle(),
-            );
+        clock.lose();
+        for window in &mut windows {
+            window.check(&clock, Instant::now());
         }
+        let both_missing = host.open_toasts().len();
+        windows[0].opened("pipewire:speakers", "Speakers");
+        let one_missing = host.open_toasts().len();
+        windows[1].opened("pipewire:speakers", "Speakers");
 
-        fn state(&self) -> Value {
-            snapshot_entry(&self.store, INSTANCE, INTERFACE)
-        }
+        assert_eq!([both_missing, one_missing], [1, 1]);
+        assert!(host.open_toasts().is_empty());
     }
 
     #[test]
-    fn the_output_starts_at_the_stored_volume_and_a_new_one_is_stored_once_it_stays_put() {
-        let app = null_engine_app();
-        app.settings.set_output_volume(0.25).unwrap();
-        let audio_engine = app.audio_engine();
+    fn a_window_that_goes_takes_its_state_and_its_warning_with_it() {
+        let host = host();
+        let mut local_output = host.local_output();
+        let no_device = Toast::warning("audio_output_no_device");
+        local_output.not_opened(None, no_device, Some(Instant::now()));
 
-        app.follow_output();
-        let restored = app.state()["volume"].clone();
-        audio_engine.set_output_volume(0.5).unwrap();
+        drop(local_output);
 
-        assert_eq!(restored, 0.25);
-        wait_until("the new volume to be stored", || {
-            app.settings.audio_output_volume().unwrap() == 0.5
-        });
-    }
-
-    #[test]
-    fn the_engine_starts_on_the_stored_clock() {
-        let app = null_engine_app();
-        let not_open = SettingValue::Text("host:interface".to_owned());
-        app.settings.set(SettingKey::AudioClock, not_open).unwrap();
-
-        app.follow_output();
-
-        let offered = snapshot_entry(&app.store, clock::INSTANCE, clock::INTERFACE);
-        assert_eq!(offered["devices"][0]["id"], "host:interface");
-        assert_eq!(offered["devices"][0]["isThere"], false);
-    }
-
-    #[test]
-    fn a_volume_that_a_full_writer_queue_refused_is_stored_at_a_later_look() {
-        let app = null_engine_app();
-        let audio_engine = app.audio_engine();
-        app.follow_output();
-        let stalled_writer = stall_writer(&app.db_writer);
-        let refused_writes = app.db_writer.refused_writes();
-
-        audio_engine.set_output_volume(0.3).unwrap();
-        wait_until("the writer to refuse the volume", || {
-            app.db_writer.refused_writes() > refused_writes
-        });
-        drop(stalled_writer);
-
-        wait_until("the volume to be stored", || {
-            app.settings.audio_output_volume().unwrap() == 0.3
-        });
-    }
-
-    #[test]
-    fn a_volume_set_right_before_the_engine_stops_is_stored_at_quit() {
-        let app = null_engine_app();
-        let audio_engine = app.audio_engine();
-        app.lifecycle
-            .on_shutdown(ShutdownStage::EngineAndDevices, "audio engine", {
-                let audio_engine = Arc::clone(&audio_engine);
-                move || audio_engine.stop()
-            });
-        app.follow_output();
-
-        audio_engine.set_output_volume(0.3).unwrap();
-        app.lifecycle.shutdown();
-
-        assert_eq!(app.settings.audio_output_volume().unwrap(), 0.3);
-    }
-
-    #[test]
-    fn storing_the_volume_at_quit_does_not_wait_for_a_device_that_opens() {
-        let app = null_engine_app();
-        let audio_engine = app.audio_engine();
-        app.follow_output();
-        let opening = audio_engine.hold_output();
-
-        audio_engine.set_output_volume(0.3).unwrap();
-        app.lifecycle.shutdown();
-
-        assert_eq!(app.settings.audio_output_volume().unwrap(), 0.3);
-        drop(opening);
-    }
-
-    #[test]
-    fn storing_the_volume_at_quit_waits_for_room_in_a_full_writer_queue() {
-        let app = null_engine_app();
-        let audio_engine = app.audio_engine();
-        app.follow_output();
-        audio_engine.set_output_volume(0.3).unwrap();
-        audio_engine.stop();
-        let stalled_writer = stall_writer(&app.db_writer);
-        let refused_writes = app.db_writer.refused_writes();
-
-        thread::scope(|scope| {
-            scope.spawn(|| app.lifecycle.shutdown());
-            wait_until("the writer to refuse the volume", || {
-                app.db_writer.refused_writes() > refused_writes
-            });
-            drop(stalled_writer);
-        });
-
-        assert_eq!(app.settings.audio_output_volume().unwrap(), 0.3);
+        assert_eq!(host.state(), Value::Null);
+        assert!(host.open_toasts().is_empty());
     }
 
     #[test]
@@ -1044,7 +840,7 @@ pub(crate) mod tests {
         let host = host();
         let mut local_output = host.local_output();
 
-        local_output.show_volume(0.25);
+        local_output.set_volume(0.25);
 
         assert_eq!(host.state()["volume"], 0.25);
     }
@@ -1056,6 +852,7 @@ pub(crate) mod tests {
             SinkError::Device(DeviceError::InvalidId("gone".to_owned())),
             SinkError::Device(DeviceError::NoSupportedConfig),
             SinkError::EngineStopped,
+            SinkError::TooManyDevices,
             SinkError::Device(DeviceError::NullBackend),
         ];
 
@@ -1068,34 +865,11 @@ pub(crate) mod tests {
                 OutputError::NotFound,
                 OutputError::Unsupported,
                 OutputError::NoEngine,
+                OutputError::TooManyDevices,
                 OutputError::Failed {
                     message: "the null backend has no output devices".to_owned()
                 },
             ]
         );
-    }
-
-    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !condition() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    /// Holds the writer until the returned sender is dropped, then fills its queue.
-    fn stall_writer(db_writer: &Writer) -> mpsc::Sender<()> {
-        let (started, wait_for_start) = mpsc::channel();
-        let (release, stalled) = mpsc::channel::<()>();
-        db_writer
-            .write(move |_| {
-                started.send(()).unwrap();
-                let _ = stalled.recv();
-                Ok(())
-            })
-            .unwrap();
-        wait_for_start.recv().unwrap();
-        while db_writer.write(|_| Ok(())).is_ok() {}
-        release
     }
 }

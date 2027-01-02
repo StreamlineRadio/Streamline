@@ -68,7 +68,7 @@ describe('the app', () => {
 			STORE_TIMEOUT_MS
 		);
 
-		assert.equal(engine.outputDevice, null);
+		assert.deepEqual(engine.outputDevices, []);
 		assert.equal(engine.clock, 'timer');
 		await assert.rejects(
 			app.inspect.call('drop_device', { id: 'alsa:hw:0,0' }),

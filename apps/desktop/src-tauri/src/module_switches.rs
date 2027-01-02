@@ -7,18 +7,20 @@
 //! |---|---|
 //! | Deck | the decks stop, with a ramp, and there are none |
 //! | Encoders | every stream stops, and none starts |
-//! | Local Output | this computer plays nothing, the streams go on |
+//! | Local Output | its devices close, so this computer plays nothing, and the streams go on |
 //! | Library | only its windows go, the library itself is part of the app |
 //!
-//! This computer also plays nothing while the layout has no Local Output window.
+//! Each Local Output window plays on a device of its own choice, so this computer also plays nothing
+//! while the layout has no such window.
 
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use streamline_broadcast::audio::AudioEngine;
 use streamline_broadcast::encoders::Encoders;
+use streamline_broadcast::outputs::{OutputLayout, OutputSettings, OutputWindow};
 use streamline_core::dialogs::{Dialog, Dialogs};
 use streamline_core::layouts::{
-    DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layouts,
+    DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layout, Layouts,
 };
 use streamline_core::onair::OnAir;
 use streamline_core::quit::SHOWN_WITHIN;
@@ -42,8 +44,8 @@ pub struct ModuleSwitches {
     on_air: Arc<OnAir>,
     dialogs: Arc<Dialogs>,
     layouts: Layouts,
-    /// Held while the Local Output goes on or off, so what came last counts.
-    output: StdMutex<()>,
+    /// Held while the Local Outputs follow the layout, so what came last counts.
+    following_outputs: StdMutex<()>,
     /// Held for a whole change, the question too. So there is one question at a time, and the
     /// change that came last is the last one done.
     changing: Mutex<()>,
@@ -68,7 +70,7 @@ impl ModuleSwitches {
             on_air,
             dialogs,
             layouts,
-            output: StdMutex::new(()),
+            following_outputs: StdMutex::new(()),
             changing: Mutex::new(()),
         };
         for module_id in [DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID] {
@@ -111,9 +113,8 @@ impl ModuleSwitches {
     async fn may_turn_off(&self, module_id: &str) -> bool {
         let deck_plays = || self.decks.as_ref().is_some_and(|decks| decks.is_playing());
         let would_go_silent = || {
-            self.audio_engine.as_ref().is_some_and(|audio_engine| {
-                audio_engine.is_output_enabled() && audio_engine.may_have_open_output()
-            })
+            let audio_engine = self.audio_engine.as_ref();
+            audio_engine.is_some_and(|audio_engine| audio_engine.outputs().may_play())
         };
         let (title_key, message_key) = match module_id {
             DECK_MODULE_ID if deck_plays() => ("module_off_deck_title", "module_off_deck_message"),
@@ -145,7 +146,7 @@ impl ModuleSwitches {
                 }
             }
             ENCODERS_MODULE_ID => self.encoders.set_enabled(enabled),
-            LOCAL_OUTPUT_MODULE_ID => self.update_output(),
+            LOCAL_OUTPUT_MODULE_ID => self.follow_outputs(),
             _ => {}
         }
     }
@@ -158,22 +159,37 @@ impl ModuleSwitches {
         if let Some(decks) = &self.decks {
             decks.follow();
         }
-        self.update_output();
+        self.follow_outputs();
     }
 
-    /// This computer plays while the Local Output is on and has a window.
-    fn update_output(&self) {
+    /// Plays in the Local Output windows of the active layout while the module is on. The devices open
+    /// after this.
+    fn follow_outputs(&self) {
         let Some(audio_engine) = &self.audio_engine else {
             return;
         };
-        let _output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        let following = self.following_outputs.lock();
+        let _following = following.unwrap_or_else(PoisonError::into_inner);
+        let is_on = self.lifecycle.is_enabled(LOCAL_OUTPUT_MODULE_ID);
         let layout = self.layouts.active();
-        let has_window = layout.is_some_and(|layout| {
-            let mut windows = layout.instances.iter();
-            windows.any(|window| window.module_id == LOCAL_OUTPUT_MODULE_ID)
-        });
         audio_engine
-            .set_output_enabled(has_window && self.lifecycle.is_enabled(LOCAL_OUTPUT_MODULE_ID));
+            .outputs()
+            .follow(layout.as_ref().map(output_layout), is_on);
+    }
+}
+
+/// The Local Output windows of a layout, in its order.
+pub fn output_layout(layout: &Layout) -> OutputLayout {
+    let instances = layout.instances.iter();
+    let windows = instances
+        .filter(|instance| instance.module_id == LOCAL_OUTPUT_MODULE_ID)
+        .map(|instance| OutputWindow {
+            id: instance.id.clone(),
+            settings: OutputSettings::from_json(&instance.settings_json),
+        });
+    OutputLayout {
+        id: layout.id.clone(),
+        windows: windows.collect(),
     }
 }
 
@@ -238,10 +254,17 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
+    use streamline_audio::backend::Backend;
+    use streamline_audio::device_watch::DeviceWatch;
+    use streamline_broadcast::local_output;
+    #[cfg(debug_assertions)]
+    use streamline_broadcast::test_devices::{CARD, TestDevices};
     use streamline_broadcast::test_host::{self, Host, config, host};
     use streamline_core::dialogs;
     use streamline_core::layouts::LIBRARY_MODULE_ID;
+    use streamline_core::settings::{AudioHost, Settings};
     use streamline_core::store::Store;
+    use streamline_core::toasts::Toasts;
     use streamline_db::Writer;
     use streamline_plugin_host::{
         CompileCache, LifecycleParts, MODULE_INTERFACE, ModuleUis, Modules, UnpackCache, test_hooks,
@@ -322,7 +345,19 @@ pub(crate) mod tests {
         }
 
         fn in_folder(folder: tempfile::TempDir) -> Self {
-            let host = host();
+            Self::of(folder, host())
+        }
+
+        /// The Local Outputs play on these devices.
+        #[cfg(debug_assertions)]
+        fn on(devices: &TestDevices) -> Self {
+            let mut host = host();
+            let toasts = Arc::new(Toasts::new(Arc::clone(&host.store)));
+            host.audio_engine = Some(devices.engine(&host.store, &toasts));
+            Self::of(tempfile::tempdir().unwrap(), host)
+        }
+
+        fn of(folder: tempfile::TempDir, host: Host) -> Self {
             let decks = Rig::new();
             let modules = lifecycle(&host.store, folder.path());
             decks.save(&[("deck-a", "A")]).unwrap();
@@ -335,9 +370,20 @@ pub(crate) mod tests {
                 &decks.layouts,
                 Some(Arc::clone(&decks.decks)),
             );
+            let settings = Settings::open(
+                Arc::clone(&host.store),
+                Arc::clone(&host.db_writer),
+                streamline_db::open(&host.db_path).unwrap(),
+            );
+            let device_watch =
+                DeviceWatch::start(Backend::Null, AudioHost::Auto, Arc::clone(&host.store));
             let app = mock_builder()
                 .manage(modules)
                 .manage(switches)
+                .manage(host.audio_engine.as_deref().cloned())
+                .manage(Arc::new(settings.unwrap()))
+                .manage(Arc::new(device_watch))
+                .manage(Arc::new(Toasts::new(Arc::clone(&host.store))))
                 .manage(decks.layouts.clone())
                 .manage(OpeningWindows::default())
                 .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
@@ -383,9 +429,10 @@ pub(crate) mod tests {
             })
         }
 
-        fn plays_here(&self) -> bool {
-            let audio_engine = self.host.audio_engine.as_ref().unwrap();
-            audio_engine.is_output_enabled()
+        /// Whether the output of this Local Output window is there.
+        fn has_output(&self, window_id: &str) -> bool {
+            let store = &self.host.store;
+            !test_host::snapshot_entry(store, window_id, local_output::INTERFACE).is_null()
         }
 
         fn add_window(&self, module_id: &str) -> String {
@@ -546,11 +593,13 @@ pub(crate) mod tests {
         assert_eq!(off(), json!(true), "no device is open");
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
         let audio_engine = fixture.host.audio_engine.as_ref().unwrap();
-        audio_engine.open_fake_device("speakers").unwrap();
+        let plays = || audio_engine.outputs().open_fake_device("speakers").unwrap();
+        plays();
         fixture.remove_window(&window);
         assert_eq!(off(), json!(true), "it is silent without a window");
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
         fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
+        plays();
 
         let kept = fixture.turn_off_and_answer(LOCAL_OUTPUT_MODULE_ID, CANCEL);
         assert_eq!(kept, json!(false));
@@ -564,26 +613,74 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn this_computer_plays_while_there_is_a_local_output_window_and_the_module_is_on() {
+    fn an_output_comes_and_goes_with_its_window_and_with_the_module() {
         let fixture = Fixture::new();
-        assert!(!fixture.plays_here());
-
         let first = fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
         let second = fixture.add_window(LOCAL_OUTPUT_MODULE_ID);
-        assert!(fixture.plays_here());
+        let are_there = || [&first, &second].map(|window| fixture.has_output(window));
+        assert_eq!(are_there(), [true, true]);
+
         fixture.remove_window(&first);
-        assert!(fixture.plays_here());
+        assert_eq!(are_there(), [false, true]);
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, false);
-        assert!(!fixture.plays_here());
+        assert_eq!(are_there(), [false, false]);
         fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
-        assert!(fixture.plays_here());
+        assert_eq!(are_there(), [false, true]);
+    }
 
-        fixture.remove_window(&second);
+    /// As a sound server that crashed halfway. The user has to be able to go on, and to leave it.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_host_that_never_answers_holds_up_no_window_no_volume_and_no_other_host() {
+        let devices = TestDevices::new(&["speakers", CARD]);
+        let app = Fixture::on(&devices);
+        let [playing, waiting, output] = [(); 3].map(|()| app.add_window(LOCAL_OUTPUT_MODULE_ID));
+        app.remove_window(&playing);
+        devices.hang(AudioHost::PipeWire, true);
+        let audio_engine = Arc::clone(app.host.audio_engine.as_deref().unwrap());
+        let speakers = devices.id("speakers");
+        let hanging_pick =
+            thread::spawn(move || audio_engine.outputs().pick(&waiting, &speakers, || ()));
+        let audio_engine = app.host.audio_engine.as_deref().unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !audio_engine.outputs().may_play() {
+            assert!(Instant::now() < deadline, "nothing opens");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let at_once = |command: &str, args: Value| {
+            let started = Instant::now();
+            let reply = invoke(&app.window, command, args);
+            assert!(started.elapsed() < Duration::from_secs(1), "{command}");
+            reply
+        };
 
-        assert!(!fixture.plays_here());
-        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, false);
-        fixture.set_enabled(LOCAL_OUTPUT_MODULE_ID, true);
-        assert!(!fixture.plays_here());
+        let place = json!({"x": 0.0, "y": 0.0, "width": 480.0, "height": 168.0});
+        let deck = at_once(
+            "layout_add_instance",
+            json!({"moduleId": DECK_MODULE_ID, "place": place}),
+        );
+        assert!(app.decks.decks.deck(deck["id"].as_str().unwrap()).is_ok());
+        for (command, args) in [
+            (
+                "output_select",
+                json!({"windowId": output, "deviceId": devices.id(CARD)}),
+            ),
+            (
+                "settings_set",
+                json!({"key": "audio.host", "value": "alsa"}),
+            ),
+            (
+                "output_set_volume",
+                json!({"windowId": output, "volume": 0.5}),
+            ),
+        ] {
+            assert_eq!(at_once(command, args), Value::Null, "{command}");
+        }
+
+        assert_eq!(hanging_pick.join().unwrap(), Ok(()));
+        let (_, open) = audio_engine.outputs().windows_and_devices();
+        assert_eq!(open, [devices.id(CARD)]);
+        devices.hang(AudioHost::PipeWire, false);
     }
 
     #[test]

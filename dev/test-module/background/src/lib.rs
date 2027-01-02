@@ -251,10 +251,20 @@ impl Background {
                 return Ok(vec![1_u8; megabytes << 20].len().to_string());
             }
             "start work" => return Ok(self.start_work(text)),
+            "start work often" => {
+                let (times, text) = text.split_once('\n').unwrap();
+                for _ in 0..number(times) {
+                    self.start_work(text);
+                }
+            }
             "stop work" => self.works.clear(),
             "stop work and start" => {
                 self.works.clear();
                 return Ok(self.start_work(text));
+            }
+            "stop work and delete a folder" => {
+                self.works.clear();
+                fs::remove_dir_all(text).map_err(failed)?;
             }
             "start work and stop it later" => {
                 let _work = self.start_work(text);
@@ -276,6 +286,12 @@ impl Background {
             "read a file and log" => {
                 let _ = fs::read_to_string(text);
                 log::info("it went on");
+            }
+            "write and sleep" => {
+                let mut file = File::create(text).map_err(failed)?;
+                file.write_all(b"the first song").map_err(failed)?;
+                background::send(&"it has the file").map_err(failed)?;
+                thread::sleep(Duration::from_secs(60));
             }
             "keep memory" => {
                 let megabytes: usize = text.parse().unwrap();

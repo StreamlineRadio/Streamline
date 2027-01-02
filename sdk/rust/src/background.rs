@@ -40,6 +40,8 @@ static IS_WORK: AtomicBool = AtomicBool::new(false);
 
 /// Background work that runs, or that ended. Dropping it stops the work at once, also while it waits for a
 /// server or a file, and the plugin hears nothing of it after that.
+///
+/// Drop it too when the work ended. An instance can keep 4096 of these, and after that nothing starts.
 #[derive(Debug)]
 #[must_use = "dropping it stops the work"]
 pub struct Background(host::Work);
@@ -62,7 +64,7 @@ impl Background {
 ///
 /// An instance has 8 of these at most, and one counts until it ended or until you drop it. One more
 /// doesn't start, and `background_ended` says so. It is the same when the plugin has too little memory
-/// left.
+/// left, or keeps 4096 values of work.
 ///
 /// The work can do what the plugin can, except for [`subscribe`](crate::state::subscribe),
 /// [`timers`](crate::timers) and this function. Those end the instance, and so do a panic in the work
@@ -83,7 +85,8 @@ where
 
 /// Gives something to the plugin, from its background work.
 /// [`Module::background_sent`](crate::Module::background_sent) gets it. Everything arrives, and in this
-/// order.
+/// order. Only background work can call this: it ends the instance when the plugin itself does, and the log
+/// says why.
 ///
 /// When the plugin is busy the values wait, 64 of them or 1 MiB together. After that this waits until
 /// there is room. It fails when the value is over 1 MiB as JSON.

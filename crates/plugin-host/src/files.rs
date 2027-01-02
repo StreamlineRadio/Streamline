@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use tokio::runtime::Handle;
-use tokio::sync::watch;
 use wasmtime::component::{HasSelf, Linker, Resource, ResourceTable};
 use wasmtime_wasi::filesystem::{Descriptor, Dir, WasiFilesystemCtx, WasiFilesystemCtxView};
 use wasmtime_wasi::p2::bindings::filesystem::preopens;
@@ -31,7 +30,7 @@ use wasmtime_wasi::{FsPerms, OpenMode, WasiCtx};
 use crate::file_calls::PluginCalls;
 use crate::file_streams::{Reader, To, Writer};
 use crate::logic::InstanceState;
-use crate::wasi::{Closing, OpenPlace, Wasi};
+use crate::wasi::{OpenPlace, Wasi};
 
 /// The current folder of a module, without its first `/`. The SDK sets it, so a path that isn't full
 /// starts with it. Without that a module would leave the `/` out, and `list.txt` would be `/list.txt`.
@@ -110,9 +109,8 @@ pub(crate) struct OpenFile {
 
 struct Open {
     descriptor: Descriptor,
-    _place: Option<OpenPlace>,
     /// Says that the file is closed when it is dropped, so it comes last.
-    closed: watch::Sender<()>,
+    place: Option<OpenPlace>,
 }
 
 impl OpenFile {
@@ -122,13 +120,8 @@ impl OpenFile {
         place: Option<OpenPlace>,
         calls: Arc<PluginCalls>,
     ) -> Self {
-        let open = Open {
-            descriptor,
-            _place: place,
-            closed: watch::Sender::new(()),
-        };
         OpenFile {
-            open: Some(open),
+            open: Some(Open { descriptor, place }),
             path,
             calls,
         }
@@ -475,7 +468,7 @@ impl HostDescriptor for Wasi {
         // What the module wrote before is there then, also on a server.
         self.wait_for_closes(|closed| *closed == path).await;
         // WASI has no error of its own for too many files.
-        let place = self.open_place().await.ok_or(ErrorCode::Quota)?;
+        let place = self.place_for_file(&path).await.ok_or(ErrorCode::Quota)?;
         let calls = Arc::clone(&self.calls);
         let open = async move |library: &mut WasiFilesystemCtxView<'_>, folder, name| {
             let opened = library.open_at(folder, links, name, how, flags).await?;
@@ -656,10 +649,8 @@ impl HostDescriptor for Wasi {
     fn drop(&mut self, file: Resource<Descriptor>) -> wasmtime::Result<()> {
         let file = Resource::<Arc<OpenFile>>::new_own(file.rep());
         let file = self.table.delete(file)?;
-        if !Arc::ptr_eq(&file, &self.root) {
-            self.closing.retain(|closing| !closing.is_over());
-            let closed = file.open().closed.subscribe();
-            self.closing.push(Closing::new(file.path.clone(), closed));
+        if let Some(place) = &file.open().place {
+            self.is_done_with(place);
         }
         Ok(())
     }
@@ -847,7 +838,7 @@ mod slow_close_tests {
     use wasmtime_wasi::p2::bindings::io::streams::HostOutputStream;
 
     use super::*;
-    use crate::wasi::OPEN_OF_ONE_PLUGIN;
+    use crate::wasi::{OPEN_OF_ONE_PLUGIN, OpenedFile};
 
     /// More than the most that anything here may wait for the file.
     const SLOW: Duration = Duration::from_secs(5);
@@ -873,7 +864,7 @@ mod slow_close_tests {
         async fn add_file(&mut self, file: File, path: &Path) -> Resource<Descriptor> {
             let mode = OpenMode::READ | OpenMode::WRITE;
             let file = wasmtime_wasi::filesystem::File::new(file, FsPerms::ReadWrite, mode, true);
-            let (place, calls) = (self.open_place().await, Arc::clone(&self.calls));
+            let (place, calls) = (self.place_for_file(path).await, Arc::clone(&self.calls));
             let file = OpenFile::new(Descriptor::File(file), path.to_owned(), place, calls);
             self.add(Arc::new(file)).unwrap()
         }
@@ -896,11 +887,18 @@ mod slow_close_tests {
             self.unlink_file_at(root, path).await
         }
 
-        async fn waits_for_a_close(&mut self, deletes: bool) -> bool {
+        /// The file is one of its own, or one that its background work had open when that was dropped.
+        async fn waits_for_a_close(&mut self, of_work: bool, deletes: bool) -> bool {
             let path = NamedTempFile::new().unwrap().into_temp_path();
             let (file, other_side) = slow_to_close();
-            let file = self.add_file(file, &path).await;
-            HostDescriptor::drop(self, file).unwrap();
+            if of_work {
+                let mut work = self.work_of_a_test();
+                work.add_file(file, &path).await;
+                drop(work);
+            } else {
+                let file = self.add_file(file, &path).await;
+                HostDescriptor::drop(self, file).unwrap();
+            }
             let started = Instant::now();
             tokio::spawn(async {
                 tokio::time::sleep(AT_ONCE).await;
@@ -934,15 +932,57 @@ mod slow_close_tests {
     #[tokio::test]
     async fn deleting_files_and_opening_the_same_one_wait_until_a_file_is_closed() {
         let mut wasi = Wasi::of_a_test();
-        for deletes in [false, true] {
+        for (of_work, deletes) in [(false, false), (false, true), (true, false), (true, true)] {
             // A process that another test starts just then has a copy of the file until it runs, and this
             // one closes at once.
             let mut tries = 1;
-            while !wasi.waits_for_a_close(deletes).await {
+            while !wasi.waits_for_a_close(of_work, deletes).await {
                 tries += 1;
-                assert!(tries <= 4, "deletes: {deletes}");
+                assert!(tries <= 4, "of work: {of_work}, deletes: {deletes}");
             }
         }
+    }
+
+    /// Nothing stops the system, so it can still make the file, or empty one that is there.
+    #[tokio::test]
+    async fn a_file_that_dropped_work_was_opening_counts_until_it_is_closed() {
+        let mut wasi = Wasi::of_a_test();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.mp3");
+        // Opening it takes until somebody opens the other side.
+        rustix::fs::mkfifoat(rustix::fs::CWD, &path, rustix::fs::Mode::RWXU).unwrap();
+        let mut work = wasi.work_of_a_test();
+        let opens = tokio::time::timeout(AT_ONCE / 5, work.open_file(&path)).await;
+        assert!(opens.is_err());
+        drop(work);
+
+        let started = Instant::now();
+        thread::spawn(move || {
+            thread::sleep(AT_ONCE);
+            File::options().write(true).open(path).unwrap();
+        });
+        let other = NamedTempFile::new().unwrap().into_temp_path();
+        wasi.delete_file(&other).await.unwrap();
+
+        assert!(started.elapsed() >= AT_ONCE);
+    }
+
+    /// As after a day of recordings that the user stops.
+    #[tokio::test]
+    async fn the_files_of_dropped_work_are_forgotten_once_they_are_closed() {
+        let wasi = Wasi::of_a_test();
+        for _ in 0..5 {
+            let file = NamedTempFile::new().unwrap();
+            let mut work = wasi.work_of_a_test();
+            work.open_file(file.path()).await.unwrap();
+            drop(work);
+            while !wasi.closing().iter().all(OpenedFile::is_closed) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        let remembered = wasi.closing().len();
+        assert_eq!(remembered, 1);
     }
 
     #[tokio::test]

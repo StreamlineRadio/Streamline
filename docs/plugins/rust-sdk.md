@@ -436,7 +436,7 @@ fn record(url: String) -> io::Result<()> {
 }
 ```
 
-Dropping the `Background` stops the work at once, also while it waits for a server or a file.
+Dropping the `Background` stops the work at once, also while it waits for a server or a file. What it was writing just then can still go to the file. When you open that file again, or start work that does, the app waits for that first, a second at most.
 
 The work runs in a second copy of your plugin, with a memory of its own. It doesn't see your variables, also not a `static`. It gets the value that you give to `start`, and it can send you something back:
 
@@ -466,6 +466,12 @@ impl Module for Sizes {
 
 All that the work sends arrives, and in that order. `background_ended` comes last, with the error of your function if it gave one. When you drop the work yourself, you hear nothing of it after that. `work` is the `id()` of the `Background`, for when you have more than one.
 
+Drop the `Background` also when its work ended. When you have a list of them, take it out in `background_ended`:
+
+```rust
+self.works.retain(|one| one.id() != work);
+```
+
 Both values go over as JSON, so a struct needs `#[derive(Serialize, Deserialize)]`. An open file or a connection can't go along. Open it in the work, and it closes when the work ends. The function can be a closure, but only one that uses nothing except its argument.
 
 The work can do what your plugin can: files, connections, `http`, the log, your settings, show state, and send commands to others. It can also send a command to your plugin itself. A few things end the instance, and the log says why:
@@ -475,9 +481,12 @@ The work can do what your plugin can: files, connections, `http`, the log, your 
 - `Recorder::with`. The copy has no `Recorder`. Send what you want to tell it.
 - A panic, as everywhere else in your plugin.
 
+The other way around, only work can call `background::send`. When your plugin itself does, that ends the instance too.
+
 These are the limits:
 
 - An instance can have 8 pieces of work at once. One more doesn't start, and `background_ended` says so. Work counts until you heard that it ended, or until you drop it. In `self.recording = Some(background::start(...))` Rust starts the new one before it drops the old one. So with 8 of them, set it to `None` first.
+- An instance can keep 4096 values of `Background`, with those of work that ended. After that nothing starts, and `background_ended` says so. Starting over 65,536 pieces in one call ends the instance.
 - The 128 MiB of memory are for the instance and its work together. Every piece takes what your plugin has when it starts, which is a little over 1 MiB for most plugins. When there is too little left, the work doesn't start and `background_ended` says so.
 - A piece of work gets half a processor core. When it computes more, it waits for its next turn. All plugins share one core, so 8 pieces that compute all the time get less than that.
 - It can go on for as long as you like. But when it computes for 10 seconds without calling the app, the app stops your instance, as it does with a command that takes too long. Reading the clock and printing count as a call too.

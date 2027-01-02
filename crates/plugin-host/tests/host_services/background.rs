@@ -4,6 +4,7 @@
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 
+use streamline_plugin_host::{Installer, PluginSource};
 use streamline_test_module::CALLER_WASM;
 
 use super::files_and_connections::{Answer, OPEN_OF_ONE_INSTANCE, TIME_TO_QUIT, ok, text};
@@ -54,6 +55,13 @@ impl Rig {
         let sent = heard[0].strip_prefix(&format!("{id} sent "));
         assert_eq!(heard[1], format!("{id} is done"));
         sent.unwrap_or_else(|| panic!("{heard:?}")).to_owned()
+    }
+
+    /// A line that the module printed just before the crash can be in the log on its own.
+    fn crash_report(&self) -> String {
+        let mut log = self.log();
+        log.retain(|line| line.contains("a module crashed"));
+        log.pop().expect("the log has the crash")
     }
 
     fn until_stopped(&self, instance_id: &str, reason: &str) {
@@ -143,7 +151,8 @@ fn what_the_work_sends_arrives_in_order_and_its_end_comes_last() {
     let all = ["1 sent a", "1 sent b", "1 sent c", "1 sent ", "1 is done"];
     assert_eq!(rig.heard(5), all);
 
-    assert_eq!(rig.work("read a file", "/no/such/file"), "2");
+    let nothing = rig.folder.path().join("nothing.txt");
+    assert_eq!(rig.work("read a file", text(&nothing)), "2");
     let heard = rig.heard(1);
     assert!(heard[0].starts_with("2 failed: "), "{heard:?}");
     assert!(heard[0].contains("NotFound"), "{heard:?}");
@@ -251,6 +260,25 @@ fn the_instance_hears_nothing_of_work_that_it_dropped() {
     assert_eq!(rig.heard(3), ["2 sent d", "2 sent ", "2 is done"]);
 }
 
+/// It waits for room in the queue, with many small values and with a large one.
+#[test]
+fn dropping_the_work_stops_it_while_it_waits_to_send() {
+    let rig = Rig::headless("com.alice.has-heard-enough");
+    let many = vec!["a"; 500].join(" ");
+    let megabyte = ((1 << 20) - 2).to_string();
+
+    for job in [
+        format!("send each\n{many}"),
+        format!("send bytes\n{megabyte}"),
+    ] {
+        assert_eq!(rig.act("start work and stop it later", &job), ok(""));
+
+        let next = rig.work("send each", "b");
+        let all = ["sent b", "sent ", "is done"].map(|what| format!("{next} {what}"));
+        assert_eq!(rig.heard(3), all);
+    }
+}
+
 #[test]
 fn a_ninth_piece_of_work_doesnt_start_and_the_instance_hears_why() {
     const OTHER: &str = "com.alice.other";
@@ -278,6 +306,38 @@ fn a_ninth_piece_of_work_doesnt_start_and_the_instance_hears_why() {
     }
 }
 
+/// As after days on air, when it never drops the values of work that ended.
+#[test]
+fn an_instance_that_keeps_too_many_values_goes_on_and_hears_why_nothing_starts() {
+    const KEPT: usize = 4_096;
+    let rig = Rig::headless("com.alice.keeps-all");
+    let ended = format!("{KEPT}\ninstance id\n");
+    assert_eq!(rig.act("start work often", &ended), ok(""));
+    // Those that did start also sent something.
+    rig.heard(KEPT + AT_ONCE);
+
+    let one_more = rig.work("log", "one more");
+
+    let why =
+        "the module keeps 4096 values of background work, and has to drop those of work that ended";
+    assert_eq!(rig.heard(1), [format!("{one_more} failed: {why}")]);
+    assert_eq!(rig.said().len(), 0);
+    rig.stop_work();
+    assert_eq!(rig.answer_of_work("count words", "a"), "a 1");
+}
+
+/// The host has all of that in its memory.
+#[test]
+fn an_instance_that_starts_work_without_end_ends() {
+    let rig = Rig::headless("com.alice.starts-forever");
+
+    assert_eq!(rig.act("start work often", "100000\nsleep\n1"), CRASHED);
+
+    let report = rig.crash_report();
+    let why = "the module starts over 65536 pieces of background work in one go";
+    assert!(report.contains(why), "{report}");
+}
+
 /// Also while the instance itself waits for something.
 #[test]
 fn a_crash_in_the_work_stops_the_instance_until_the_user_loads_it_again() {
@@ -290,11 +350,7 @@ fn a_crash_in_the_work_stops_the_instance_until_the_user_loads_it_again() {
     assert_eq!(rig.end(waits, WAIT), CRASHED);
 
     rig.until_stopped(&rig.module_id, "crashed");
-    let log = rig.log();
-    let [report] = &log[..] else {
-        panic!("{log:?}");
-    };
-    assert!(report.contains("a module crashed"), "{report}");
+    let report = rig.crash_report();
     assert!(report.contains("background work"), "{report}");
     assert!(report.contains("no more jingles"), "{report}");
     assert_eq!(rig.act("count words", "a"), CRASHED);
@@ -328,22 +384,20 @@ fn what_work_cant_do_stops_the_instance_and_the_log_says_why() {
         ("start work", "log\na", "background work can't start other"),
         ("use the plugin", "", "background work can't use the plugin"),
     ] {
-        let before = rig.log().len();
         // The instance can be gone before it answers.
         let _ = rig.act("start work", &format!("{what}\n{text}"));
         rig.until_stopped(&rig.module_id, "crashed");
-        let log = rig.log().split_off(before);
-        assert!(log[0].contains(why), "{what}: {log:?}");
+        let report = rig.crash_report();
+        assert!(report.contains(why), "{what}: {report}");
 
         rig.lifecycle.load_again(&rig.module_id);
         rig.wait_until_it_runs(&rig.module_id);
     }
 
-    let before = rig.log().len();
     assert_eq!(rig.act("send bytes", "1"), CRASHED);
-    let log = rig.log().split_off(before);
+    let report = rig.crash_report();
     let why = "only background work can send";
-    assert!(log[0].contains(why), "{log:?}");
+    assert!(report.contains(why), "{report}");
 }
 
 #[test]
@@ -358,6 +412,38 @@ fn turning_the_plugin_off_stops_all_its_work() {
     rig.lifecycle.set_enabled(&rig.module_id, false).unwrap();
 
     clients.into_iter().for_each(assert_is_closed);
+}
+
+/// The new version starts next to the one that runs, and takes its place then.
+#[test]
+fn an_update_stops_the_work_of_the_version_before() {
+    const PLUGIN: &str = "com.alice.updates";
+    let rig = Rig::without_plugins(PLUGIN, "en", no_folders);
+    let installer = Installer::new(
+        Arc::clone(&rig.lifecycle),
+        Arc::new(UnpackCache::new(rig.folder.path().join("cache"))),
+        streamline_db::open(&rig.folder.path().join("streamline.db")).unwrap(),
+        rig.folder.path().join("plugins"),
+    );
+    let install = |version: &str| {
+        let manifest = manifest(PLUGIN, BACKGROUND, "kind = \"headless\"\n");
+        let manifest = manifest.replace("version = \"1.0.0\"", &format!("version = \"{version}\""));
+        let package = package(rig.folder.path(), &manifest, BACKGROUND_WASM, &[]);
+        test_hooks::keep_code(&rig.compile_cache, &package.id, BACKGROUND_WASM);
+        let package = Package::read(&package.path).unwrap();
+        installer.install(&package, PluginSource::File).unwrap();
+        rig.wait_until_it_runs(PLUGIN);
+    };
+    install("1.0.0");
+    let server = SilentServer::new();
+    rig.work("connect", &server.address());
+    let client = server.next();
+
+    install("1.1.0");
+
+    assert_is_closed(client);
+    assert_eq!(rig.act("heard", ""), ok("[]"));
+    assert_eq!(rig.answer_of_work("count words", "a"), "a 1");
 }
 
 #[test]
@@ -397,11 +483,8 @@ fn an_instance_and_its_work_share_the_memory() {
     // The instance keeps what it once took. It can be gone before it answers.
     let _ = rig.act("start work", "keep memory\n50");
     rig.until_stopped(&rig.module_id, "crashed");
-    assert!(
-        rig.log()[0].contains("memory allocation of"),
-        "{:?}",
-        rig.log()
-    );
+    let report = rig.crash_report();
+    assert!(report.contains("memory allocation of"), "{report}");
 }
 
 #[test]
@@ -430,12 +513,55 @@ fn an_instance_and_its_work_share_the_places_for_open_files() {
     let left = (OPEN_OF_ONE_INSTANCE - 200).to_string();
     assert!(opened.starts_with(&left), "{opened}");
     assert!(opened.contains("QuotaExceeded"), "{opened}");
-    // The system closes those of the work a moment later.
-    for _ in 0..OPEN_OF_ONE_INSTANCE - 200 {
-        wait_until("there is room for one more", || {
-            rig.act("keep files open", &open(1)) == ok("1")
-        });
+    // Those of the work are free as soon as it ended.
+    let rest = rig.act("keep files open", &open(OPEN_OF_ONE_INSTANCE - 200));
+    assert_eq!(rest, ok(&left));
+}
+
+/// Windows deletes no folder with an open file in it.
+#[test]
+fn a_folder_can_go_when_the_work_that_writes_in_it_is_dropped() {
+    let rig = Rig::headless("com.alice.cleans-up");
+    let folder = rig.folder.path().join("recordings");
+    for _ in 0..5 {
+        std::fs::create_dir(&folder).unwrap();
+        let id = rig.work("write and sleep", text(&folder.join("a.mp3")));
+        assert_eq!(rig.heard(1), [format!("{id} sent it has the file")]);
+
+        let deleted = rig.act("stop work and delete a folder", text(&folder));
+
+        assert_eq!(deleted, ok(""));
+        assert!(!folder.exists());
     }
+}
+
+/// And the other plugins don't wait with it.
+#[cfg(unix)]
+#[test]
+fn an_instance_waits_a_second_at_most_for_a_file_of_work_that_it_dropped() {
+    const OTHER: &str = "com.alice.goes-on";
+    let rig = Rig::headless("com.alice.waits-for-its-work");
+    rig.add_headless(OTHER);
+    let hung = HungFiles::new(1);
+    let file = rig.folder.path().join("a.txt");
+    std::fs::write(&file, "a").unwrap();
+    rig.work("read a file", text(&hung.path(0)));
+    rig.work("sleep", "200");
+    rig.heard(2);
+    rig.stop_work();
+
+    let started = Instant::now();
+    let deletes = rig.start(&rig.module_id, "delete a file", text(&file));
+    let mut answers = 0;
+    while !deletes.is_finished() {
+        rig.assert_goes_on(OTHER);
+        answers += 1;
+    }
+
+    assert_eq!(rig.end(deletes, WAIT), ok(""));
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(answers > 10, "{answers}");
+    hung.answer(0);
 }
 
 #[test]
@@ -567,7 +693,8 @@ fn work_that_hangs_stops_the_instance_after_10_seconds_of_computing() {
     }
     assert!(started.elapsed() >= Duration::from_secs(15));
     rig.until_stopped("window-1", "hung");
-    assert!(rig.log()[0].contains("it took too long"), "{:?}", rig.log());
+    let report = rig.crash_report();
+    assert!(report.contains("it took too long"), "{report}");
     let end = started + Duration::from_secs(26);
     thread::sleep(end.saturating_duration_since(Instant::now()));
     assert_eq!(rig.heard_in("window-2", 2)[1], "1 is done");

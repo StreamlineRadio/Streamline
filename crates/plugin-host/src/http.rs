@@ -422,7 +422,7 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::wasi::{Closing, OPEN_OF_ONE_PLUGIN};
+    use crate::wasi::{OPEN_OF_ONE_PLUGIN, OpenedFile};
 
     /// As a server whose first address is one of IPv6, on a network where that goes nowhere.
     #[tokio::test]
@@ -457,8 +457,8 @@ mod tests {
         let all = u32::try_from(OPEN_OF_ONE_PLUGIN).unwrap();
         let _all_places = places.try_acquire_many(all).unwrap();
         let (_hangs, closed) = watch::channel(());
-        let file = Closing::new("/dead/a.txt".into(), closed);
-        wasi.closing.push(file);
+        let file = OpenedFile::new("/dead/a.txt".into(), closed);
+        wasi.closing().push(file);
         let request = Request {
             method: "GET".to_owned(),
             url: "http://127.0.0.1:1".to_owned(),
@@ -473,6 +473,6 @@ mod tests {
         assert!(matches!(refused.kind, ErrorKind::NoRoom), "{refused:?}");
         assert!(took < Duration::from_secs(1), "{took:?}");
         // Whoever deletes the file still waits for it.
-        assert_eq!(wasi.closing.len(), 1);
+        assert_eq!(wasi.closing().len(), 1);
     }
 }

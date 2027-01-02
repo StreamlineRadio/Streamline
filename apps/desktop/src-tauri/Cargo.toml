@@ -82,7 +82,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 [target.'cfg(target_os = "windows")'.dependencies]
 webview2-com = "0.39"
 windows = { version = "0.62", default-features = false, features = ["std", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
-windows-core = "0.62"
+windows-core = "0.101"
 
 [dev-dependencies]
 streamline-broadcast = { path = "../../../crates/broadcast", features = ["test-hooks"] }

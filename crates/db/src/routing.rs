@@ -39,7 +39,7 @@ pub struct Edge {
 }
 
 /// Who made a connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum Origin {
     /// The app, which makes its own ones again at every change of the layout.
@@ -49,7 +49,7 @@ pub enum Origin {
 }
 
 /// What a connection goes into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum TargetKind {
     /// The node does something with the sound.

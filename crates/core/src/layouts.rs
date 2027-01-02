@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
+use crate::autoconnect::{AutomaticPort, Plugins};
 use crate::routing::{Routing, RoutingError};
 
 pub use streamline_db::module_instances::ModuleInstance;
@@ -200,7 +201,10 @@ impl Layout {
         layout
             .routing
             .replace_window_ids(|old_id| new_id_by_old_id.get(old_id).cloned());
-        layout.routing.settle(&layout.instances);
+        // What the app connected of the plugins stays: saving goes by the ports that they have here.
+        layout
+            .routing
+            .settle(&layout.instances, &Plugins::default());
         layout.routing.check()?;
         Ok(layout)
     }
@@ -262,10 +266,10 @@ impl Layout {
     }
 
     /// Fills in what the app decides of a layout: the letters of the decks, and the connections
-    /// that the user didn't make by hand.
-    fn settle(&mut self) {
+    /// that the user didn't make by hand. Gives the ports of those. A second time changes nothing.
+    fn settle(&mut self, plugins: &Plugins) -> Vec<AutomaticPort> {
         self.letter_decks();
-        self.routing.settle(&self.instances);
+        self.routing.settle(&self.instances, plugins)
     }
 
     /// Gives every Deck window without a title the first letter that no other Deck window of the
@@ -354,6 +358,8 @@ struct Inner {
 #[derive(Default)]
 struct State {
     active: Option<Layout>,
+    /// Whose ports the app connects.
+    plugins: Arc<Plugins>,
     save_timer: Option<JoinHandle<()>>,
     /// Counts the changes to the active layout.
     revision: u64,
@@ -402,7 +408,7 @@ impl Layouts {
             .into_iter()
             .find(|row| row.is_active)
         {
-            Some(row) => read(&mut db_reader, &row.id)?,
+            Some(row) => read(&mut db_reader, &row.id, &Plugins::default())?,
             None => None,
         };
         Ok(Layouts {
@@ -459,11 +465,56 @@ impl Layouts {
         if let Some(active) = self.active().filter(|active| active.id == id) {
             return Ok(Some(active));
         }
-        read(&mut lock(&self.inner.db_reader), id)
+        let plugins = Arc::clone(&lock(&self.inner.state).plugins);
+        read(&mut lock(&self.inner.db_reader), id, &plugins)
     }
 
     pub fn active(&self) -> Option<Layout> {
         lock(&self.inner.state).active.clone()
+    }
+
+    /// The active layout, with the ports that the app connects in it.
+    pub fn active_with_ports(&self) -> Option<(Layout, Vec<AutomaticPort>)> {
+        let (mut layout, plugins) = {
+            let state = lock(&self.inner.state);
+            (state.active.clone()?, Arc::clone(&state.plugins))
+        };
+        let ports = layout.settle(&plugins);
+        Some((layout, ports))
+    }
+
+    /// Connects by what these plugins ask for from now on. Until the first time nothing is known of
+    /// the plugins, and what was connected to them stays. True when the active layout has other
+    /// connections or waiting ports by that. A save is scheduled for other connections only.
+    pub fn set_plugins(&self, plugins: Arc<Plugins>) -> bool {
+        let before = {
+            let mut state = lock(&self.inner.state);
+            mem::replace(&mut state.plugins, Arc::clone(&plugins))
+        };
+        loop {
+            let (active, revision) = {
+                let state = lock(&self.inner.state);
+                let Some(active) = state.active.clone() else {
+                    return false;
+                };
+                (active, state.revision)
+            };
+            // Not under the lock: many ports take a while, and a window that opens would wait for it.
+            let mut settled = active.clone();
+            let ports_before = settled.settle(&before);
+            let ports = settled.settle(&plugins);
+            if has_same_edges(&settled.routing, &active.routing) {
+                return ports != ports_before;
+            }
+            let mut state = lock(&self.inner.state);
+            if state.revision == revision {
+                self.change(&mut state, |layout| {
+                    layout.routing = settled.routing;
+                    Some(())
+                });
+                return true;
+            }
+        }
     }
 
     /// Writes the layout and replaces its module windows, and waits for the commit. The host
@@ -480,11 +531,11 @@ impl Layouts {
         if let Some(created_at) = self.inner.check_before_save(&layout)? {
             layout.created_at = created_at;
         }
-        layout.settle();
-        layout.routing.check()?;
-        layout.updated_at = now_millis();
         let (old_active_write, committed, replaced) = {
             let mut state = lock(&self.inner.state);
+            layout.settle(&state.plugins);
+            layout.routing.check()?;
+            layout.updated_at = now_millis();
             let is_active_layout = state
                 .active
                 .as_ref()
@@ -578,9 +629,10 @@ impl Layouts {
         state
             .active
             .get_or_insert_with(|| Layout::empty(layout_name));
+        let plugins = Arc::clone(&state.plugins);
         self.change(&mut state, |layout| {
             layout.put_on_top(module_id, place);
-            layout.settle();
+            layout.settle(&plugins);
             layout.instances.last().cloned()
         })
         .expect("the layout has the new window")
@@ -600,12 +652,14 @@ impl Layouts {
     /// Takes a window out of the active layout, with its settings and its connections, and
     /// schedules a save. Does nothing when there is no such window.
     pub fn remove_instance(&self, instance_id: &str) {
-        self.change(&mut lock(&self.inner.state), |layout| {
+        let mut state = lock(&self.inner.state);
+        let plugins = Arc::clone(&state.plugins);
+        self.change(&mut state, |layout| {
             let count = layout.instances.len();
             layout
                 .instances
                 .retain(|instance| instance.id != instance_id);
-            layout.settle();
+            layout.settle(&plugins);
             (layout.instances.len() < count).then_some(())
         });
     }
@@ -760,10 +814,16 @@ fn committed_result(
     Ok(received.map_err(|_| streamline_db::Error::WriterStopped)??)
 }
 
+/// Whether the connections are the same ones, in whatever order.
+fn has_same_edges(one: &Routing, other: &Routing) -> bool {
+    let [one, other] = [one, other].map(|routing| routing.edges.iter().collect::<HashSet<_>>());
+    one == other
+}
+
 /// A layout, its module windows and its routing, read in one transaction so they belong together. A
 /// Deck window stored without a title, as an older version left it, reads with a letter, and a
 /// layout stored without a routing with the connections that the app makes.
-fn read(conn: &mut Connection, id: &str) -> Result<Option<Layout>, LayoutError> {
+fn read(conn: &mut Connection, id: &str, plugins: &Plugins) -> Result<Option<Layout>, LayoutError> {
     let transaction = conn.transaction().map_err(streamline_db::Error::from)?;
     let Some(row) = streamline_db::layouts::get(&transaction, id)? else {
         return Ok(None);
@@ -771,11 +831,11 @@ fn read(conn: &mut Connection, id: &str) -> Result<Option<Layout>, LayoutError> 
     let instances = streamline_db::module_instances::list(&transaction, id)?;
     let routing = Routing::from_rows(streamline_db::routing::get(&transaction, id)?);
     let mut layout = Layout::from_rows(row, instances, routing);
-    layout.settle();
+    layout.settle(plugins);
     if let Err(err) = layout.routing.check() {
         tracing::warn!(%err, layout = layout.name, "the stored routing can't be used");
         layout.routing = Routing::default();
-        layout.settle();
+        layout.settle(plugins);
     }
     Ok(Some(layout))
 }
@@ -866,10 +926,11 @@ mod tests {
     use std::time::Instant;
 
     use streamline_db::{layouts, module_instances};
-    use streamline_plugin_api::HostNode;
+    use streamline_plugin_api::{Connect, HostNode, PortKind};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::autoconnect::{self, PluginPort, PluginPorts};
     use crate::routing::{self, Edge, Endpoint, NodeId, Origin, TargetKind};
 
     /// A database on disk with the writer in front of it, and a runtime for the debounce.
@@ -2692,6 +2753,175 @@ mod tests {
             ]
         );
         assert!(copy.routing.manual_ports.contains(&input(spare)));
+    }
+
+    const JINGLES: &str = "com.alice.jingles";
+    const MIXER: &str = "com.alice.mixer";
+
+    /// A mixer that goes to the master, and jingles that ask for it.
+    fn plugins() -> Arc<Plugins> {
+        let port = |name: &str, kind, connect: Option<&str>| PluginPort {
+            name: name.to_owned(),
+            kind,
+            connect: connect.map(|target| Connect::All(vec![target.parse().unwrap()])),
+        };
+        let plugin = |ports| PluginPorts {
+            has_window: true,
+            implements: Vec::new(),
+            ports,
+        };
+        let jingles = plugin(vec![port("out", PortKind::Output, Some(MIXER))]);
+        let mixer = plugin(vec![
+            port("in", PortKind::Input, None),
+            port("out", PortKind::Output, Some("host:master")),
+        ]);
+        let read = [(JINGLES, jingles), (MIXER, mixer)];
+        let read = read.map(|(id, plugin)| (id.to_owned(), plugin));
+        Arc::new(Plugins {
+            installed: read.iter().map(|(id, _)| id.clone()).collect(),
+            read: read.into(),
+        })
+    }
+
+    /// The decks and then a window for each plugin.
+    fn plugin_layout(id: &str) -> Layout {
+        let mut layout = deck_layout(id, true, &["A"]);
+        layout.instances.extend([
+            instance(&format!("{id}-jingles"), JINGLES, ""),
+            instance(&format!("{id}-mixer"), MIXER, ""),
+        ]);
+        layout
+    }
+
+    const WITH_PLUGINS: [&str; 4] = [
+        "main-0 → host:master",
+        "main-0 → host:monitor",
+        "main-jingles → main-mixer",
+        "main-mixer → host:master",
+    ];
+
+    #[test]
+    fn the_windows_of_plugins_are_connected_once_it_is_known_what_they_ask_for() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(plugin_layout("main")).unwrap();
+        let connected = || connections(&layouts.active().unwrap());
+        assert_eq!(connected(), WITH_PLUGINS[..2]);
+
+        assert!(layouts.set_plugins(plugins()));
+        assert_eq!(connected(), WITH_PLUGINS);
+        assert!(!layouts.set_plugins(plugins()));
+
+        // What a port waits for is news too, and nothing to save.
+        let mut asks_for_more = Plugins::clone(&plugins());
+        let jingles = asks_for_more.read.get_mut(JINGLES).unwrap();
+        let targets = [MIXER, "bus:cue"].map(|target| target.parse().unwrap());
+        jingles.ports[0].connect = Some(Connect::All(targets.into()));
+        let updated_at = layouts.active().unwrap().updated_at;
+        assert!(layouts.set_plugins(Arc::new(asks_for_more)));
+        assert_eq!(connected(), WITH_PLUGINS);
+        assert_eq!(layouts.active().unwrap().updated_at, updated_at);
+        layouts.set_plugins(plugins());
+
+        layouts.remove_instance("main-mixer");
+        assert_eq!(connected()[2..], ["main-jingles → host:monitor"]);
+        let (layout, ports) = layouts.active_with_ports().unwrap();
+        assert_eq!(layout, layouts.active().unwrap());
+        assert_eq!(autoconnect::waiting(&ports)[0].targets[0].target, MIXER);
+        let mixer = layouts.add_instance(MIXER, PLACE, "Default").id;
+        assert_eq!(connected()[2], format!("main-jingles → {mixer}"));
+
+        // Also in a layout that isn't the active one.
+        layouts.save(layout_without_decks("other")).unwrap();
+        assert_eq!(
+            connections(&layouts.load("main").unwrap().unwrap())[2],
+            format!("main-jingles → {mixer}")
+        );
+    }
+
+    fn layout_without_decks(id: &str) -> Layout {
+        deck_layout(id, true, &[])
+    }
+
+    #[test]
+    fn after_a_restart_the_plugins_are_connected_as_before_and_nothing_is_saved_for_it() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.set_plugins(plugins());
+        layouts.save(plugin_layout("main")).unwrap();
+        let saved = layouts.active().unwrap();
+        drop(layouts);
+
+        let restarted = fixture.open(SAVE_DEBOUNCE);
+        let mut connected = connections(&restarted.active().unwrap());
+        connected.sort();
+        assert_eq!(connected, WITH_PLUGINS);
+        assert_eq!(restarted.active_with_ports().unwrap().1.len(), 1);
+
+        restarted.set_plugins(plugins());
+        assert_eq!(restarted.active().unwrap().updated_at, saved.updated_at);
+        assert!(!lock(&restarted.inner.state).is_dirty());
+        assert_eq!(restarted.active_with_ports().unwrap().1.len(), 4);
+    }
+
+    #[test]
+    fn a_window_that_opens_while_the_plugins_change_is_there_and_connected() {
+        // Enough for one to open right while the app connects the others.
+        const WINDOWS: usize = 300;
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        layouts.save(plugin_layout("main")).unwrap();
+        let known = plugins();
+
+        thread::scope(|scope| {
+            let opening = scope.spawn(|| {
+                for _ in 0..WINDOWS {
+                    layouts.add_instance(JINGLES, PLACE, "Default");
+                }
+            });
+            while !opening.is_finished() {
+                for now in [&Arc::default(), &known] {
+                    layouts.set_plugins(Arc::clone(now));
+                    let active = layouts.active().unwrap();
+                    let mut settled = active.clone();
+                    settled.settle(now);
+                    assert!(has_same_edges(&settled.routing, &active.routing));
+                }
+            }
+        });
+
+        let active = layouts.active().unwrap();
+        assert_eq!(active.instances.len(), 3 + WINDOWS);
+        let mixer = |edge: &&Edge| edge.to.node == NodeId::Module("main-mixer".to_owned());
+        assert_eq!(
+            active.routing.edges.iter().filter(mixer).count(),
+            1 + WINDOWS
+        );
+    }
+
+    #[test]
+    fn a_copy_of_a_layout_keeps_the_connections_of_plugins_that_are_not_known() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.set_plugins(plugins());
+        layouts.save(plugin_layout("main")).unwrap();
+        let exported = layouts.export("main").unwrap();
+        layouts.set_plugins(Arc::default());
+
+        let copy = Layout::import(&exported).unwrap();
+        layouts.save(copy.clone()).unwrap();
+
+        let [deck, jingles, mixer] = [0, 1, 2].map(|index| copy.instances[index].id.as_str());
+        let mut connected = connections(&layouts.load(&copy.id).unwrap().unwrap());
+        connected.sort();
+        let mut expected = [
+            format!("{deck} → host:master"),
+            format!("{deck} → host:monitor"),
+            format!("{jingles} → {mixer}"),
+            format!("{mixer} → host:master"),
+        ];
+        expected.sort();
+        assert_eq!(connected, expected);
     }
 
     #[test]

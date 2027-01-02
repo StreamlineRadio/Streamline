@@ -1988,6 +1988,28 @@ export type VersionChange = "newer" | "older" |
 /**  Another package with the same version, as its maker has while working on it. */
 "same";
 
+/**  A port that isn't connected to all it asks for, as the store has it. */
+export type WaitingPort = {
+	port: Endpoint,
+	targets: WaitingTarget[],
+};
+
+export type WaitingReason = 
+/**  There is no such bus or module in the layout, or the module has no port that fits. */
+"missing" | 
+/**  The user connected it by hand, or `?free` finds none without a connection. */
+"taken" | 
+/**  The sound would go round. */
+"loop" | 
+/**  The monitor would go to the master. Only the user does that. */
+"monitorToMaster";
+
+export type WaitingTarget = {
+	/**  As the manifest has it, such as `com.alice.mixer`. */
+	target: string,
+	reason: WaitingReason,
+};
+
 export type WindowDefaultsError = 
 /**  The changes are not a JSON object. */
 { kind: "invalid"; message: string } | { kind: "db"; message: string };

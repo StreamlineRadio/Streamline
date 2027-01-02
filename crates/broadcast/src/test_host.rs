@@ -13,6 +13,7 @@ use std::time::Duration;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use streamline_audio::backend::Backend;
+use streamline_core::autoconnect::Plugins;
 use streamline_core::health::Health;
 use streamline_core::layouts::{DECK_MODULE_ID, ModuleInstance};
 use streamline_core::onair::OnAir;
@@ -60,6 +61,14 @@ pub fn deck_routing<'a>(window_ids: impl IntoIterator<Item = &'a str>) -> Routin
 
 /// The routing of a layout with these windows, as the app makes it. Each is an id with the module.
 pub fn default_routing<'a>(windows: impl IntoIterator<Item = (&'a str, &'a str)>) -> Routing {
+    routing_with(&Plugins::default(), windows)
+}
+
+/// The same with the ports of these plugins.
+pub fn routing_with<'a>(
+    plugins: &Plugins,
+    windows: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Routing {
     let windows: Vec<ModuleInstance> = windows
         .into_iter()
         .map(|(window_id, module_id)| ModuleInstance {
@@ -76,7 +85,7 @@ pub fn default_routing<'a>(windows: impl IntoIterator<Item = (&'a str, &'a str)>
         })
         .collect();
     let mut routing = Routing::default();
-    routing.settle(&windows);
+    routing.settle(&windows, plugins);
     routing
 }
 

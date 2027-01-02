@@ -229,6 +229,7 @@ Every port has these fields:
 - `name`: what the routing graph knows the port by. Letters and digits, a letter first, and dots in between as in `in.a`. It has 100 characters at most, and no other port of the module has the same name.
 - `label`: a text, or one per language with at least `en`. One line of 100 characters at most.
 - `type`: `input`, `output` or `sidechain`.
+- `connect`: where the app connects the port, see [below](#where-a-port-is-connected). You can leave it out.
 
 A `sidechain` is an input your module only listens to. A plugin that turns the music down while someone talks has the microphone on its sidechain. Nothing of a sidechain may be in what your module puts out.
 
@@ -240,7 +241,66 @@ The connections of your ports are part of the layout. They are saved with it and
 - When the user closes a window of your module, the connections of that window go.
 - A connection that would make a loop is refused. For that check, everything that goes into your module comes out of all its outputs again, what goes into a sidechain too.
 
-The app has the ports of your module, but there is no way yet to send sound through them (#275 and #953) or to say where they want to be connected (#270).
+The app has the ports of your module and connects them, but there is no way yet to send sound through them (#275 and #953).
+
+### Where a port is connected
+
+With `connect` a port says where the app connects it by itself. The user can always connect it to something else, and then the app leaves the port alone.
+
+```toml
+[[ports]]
+name = "out"
+label = "Sound"
+type = "output"
+connect = { firstOf = ["com.alice.mixer#voice?free", "bus:voice"], else = ["host:master", "host:monitor"] }
+```
+
+`connect` is one of these:
+
+- One target, such as `connect = "host:master"`.
+- A list. The port is connected to all of them.
+- `firstOf`, and `else` if you want. The port is connected to the first target of `firstOf` that is there, or else to all targets of `else`.
+
+These are the targets:
+
+- `host:master`: what the streams get.
+- `host:monitor`: what the user hears.
+- `bus:cue`: the bus with that name in the layout.
+- `com.alice.mixer`: the first port of that module that fits. For an output that is its first input, and for an input or a sidechain its first output.
+- `com.alice.mixer#voice`: that port of the module. With `#in` you also get `in.a`, `in.b` and so on, the first one of them. An output goes to a sidechain only when you name it like this.
+- `interface:com.alice:crossfader@1#in`: that port of the first module that implements the interface.
+- `none`: nothing. It is for an output that has to be silent until the user connects it. Write it as the only target, or as the only one of `else`.
+
+A module can have several windows. Then the port goes to the first one in the layout, and to the next one when that window closes. Put `?free` after a module or an interface to get the first one without a connection. Two windows that ask for `com.alice.mixer?free` get a mixer each when there are two. When every mixer has a connection, they get the next free port of one.
+
+What happens when a target isn't there:
+
+- The port waits for it. When the module or the bus comes, the app connects the port, and on air it tells the user.
+- Of a list the other targets are connected.
+- An output that reaches nothing goes to `host:monitor`, just like an output without `connect`. The app never sends it to `host:master` when you don't name that.
+- An input that reaches nothing is silent.
+
+A target also counts as not there when the user connected that port of the other module by hand, or when the connection would make a loop.
+
+The app never connects the monitor to the master, also not through your module. An output that names nothing goes to `host:monitor`, so a module that listens there and plays on `host:master` would put it on the stream. Of the connections on such a path the last one waits. The order is that of the windows in the layout, and then that of the ports in the manifest. Only the user can make the whole path, by hand. A sidechain isn't part of such a path, because nothing of it is in what your module puts out. For a module with these two ports it is the output that waits:
+
+```toml
+[[ports]]
+name = "in"
+label = "Monitor"
+type = "input"
+connect = "host:monitor"
+
+[[ports]]
+name = "out"
+label = "Sound"
+type = "output"
+connect = "host:master"
+```
+
+A module without a window counts as being in every layout for as long as it is installed.
+
+At most 50 targets fit in a list. When a target can't be read, or a list is empty or has the same target twice, the plugin isn't installed and the user sees what is wrong with it.
 
 ## Host API versions
 

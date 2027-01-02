@@ -15,17 +15,19 @@ use streamline_audio::scheduler::{Timeline, timeline};
 use streamline_audio::tap::tap_ring;
 use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, SAMPLE_RATE, SILENCE};
+use streamline_core::autoconnect::{PluginPort, PluginPorts, Plugins};
 use streamline_core::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, MICROPHONE_MODULE_ID};
 use streamline_core::routing::{
     Edge, Endpoint, IN, OUT, Origin, Routing, SELF_MONITOR, SIDECHAIN, TargetKind, UtilityNode,
     UtilityParams,
 };
 use streamline_media::{Deck, DeckEvent, ReadGate};
+use streamline_plugin_api::{Connect, PortKind};
 
 use crate::audio::EnginePlayer;
 use crate::audio::tests::song;
 use crate::microphone::EngineMicrophone;
-use crate::test_host::{deck_routing, default_routing};
+use crate::test_host::{deck_routing, default_routing, routing_with};
 use crate::wiring::{PlayingDevice, Wiring};
 
 const FADE_FRAMES: usize = SAMPLE_RATE as usize / 100;
@@ -556,6 +558,53 @@ fn the_same_routing_again_makes_no_graph() {
     studio.change(&[&deck], &same.clone());
 
     assert_eq!(studio.playback.graphs, 0);
+}
+
+/// The app doesn't play the ports of a plugin yet, so the sound of the others may not notice it.
+#[test]
+fn what_the_app_connects_for_a_plugin_makes_no_graph() {
+    let mut studio = Studio::new();
+    let deck = studio.playing_deck("a");
+    const EFFECT: &str = "com.alice.effect";
+    let port = |name: &str, kind, target: &str| PluginPort {
+        name: name.to_owned(),
+        kind,
+        connect: Some(Connect::All(vec![target.parse().unwrap()])),
+    };
+    let ports = vec![
+        port("in", PortKind::Input, "streamline.deck"),
+        port("out", PortKind::Output, EFFECT),
+    ];
+    let effect = PluginPorts {
+        has_window: true,
+        implements: Vec::new(),
+        ports,
+    };
+    let plugins = Plugins {
+        read: [(EFFECT.to_owned(), effect)].into(),
+        ..Plugins::default()
+    };
+    let deck_window = ("a", DECK_MODULE_ID);
+    let [first, second] = ["first", "second"].map(|id| (id, EFFECT));
+    let mut before = Routing::default();
+    for (index, windows) in [
+        vec![deck_window],
+        vec![first, deck_window],
+        vec![second, first, deck_window],
+        vec![second, deck_window],
+        vec![deck_window],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now = routing_with(&plugins, windows);
+        assert_ne!(now, before);
+        before.clone_from(&now);
+
+        studio.change(&[&deck], &now);
+
+        assert_eq!(studio.playback.graphs, usize::from(index == 0));
+    }
 }
 
 #[test]

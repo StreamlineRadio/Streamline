@@ -706,6 +706,22 @@ mod tests {
     }
 
     #[test]
+    fn a_version_that_gives_the_place_back_leaves_no_ports_behind() {
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        let port = "[[ports]]\nname = \"out\"\nlabel = \"Out\"\ntype = \"output\"\n";
+        let has_port = package(&[
+            file("manifest.toml", manifest(LOGGER, "2.0.0") + port),
+            stored_file("logic.wasm", wat::parse_str(TRAPS_AT_START).unwrap()),
+        ]);
+
+        rig.install(has_port).unwrap_err();
+
+        let known = rig.lifecycle.known_plugins().borrow().clone();
+        assert!(known.read[LOGGER].ports.is_empty(), "{known:?}");
+    }
+
+    #[test]
     fn a_version_that_needs_what_is_not_there_gives_the_place_back() {
         let rig = Rig::new();
         rig.install(logger()).unwrap();

@@ -119,9 +119,13 @@ pub struct Handover {
 
 impl Handover {
     pub fn of_this_process() -> Self {
+        #[cfg(target_os = "linux")]
+        let folder = crate::appimage::launch_folder();
+        #[cfg(not(target_os = "linux"))]
+        let folder = std::env::current_dir();
         Self {
             arguments: std::env::args_os().collect(),
-            working_dir: std::env::current_dir().unwrap_or_default().into_os_string(),
+            working_dir: folder.unwrap_or_default().into_os_string(),
         }
     }
 }

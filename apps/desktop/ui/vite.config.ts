@@ -8,6 +8,8 @@ export default defineConfig({
 	clearScreen: false,
 	// `TAURI_ENV_DEBUG` tells a debug build of the app from a release build.
 	envPrefix: ['VITE_', 'TAURI_ENV_'],
+	// The licenses of the npm packages in the app, in `dist/.vite/license.md`.
+	build: { license: true },
 	server: {
 		port: 1420,
 		strictPort: true

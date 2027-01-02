@@ -22,6 +22,7 @@
 	"already_running_cancel": "Annuleren",
 	"already_running_cannot_end": "Streamline kan niet worden afgesloten. Sluit het af in de taakbeheerder en start Streamline opnieuw.",
 	"already_running_cannot_start": "Streamline is afgesloten, maar kan niet opnieuw starten. Start het zelf.",
+	"plugin_file_type": "Streamline-plugin",
 	"audio_backend_unknown": "Streamline draait zonder audio: STREAMLINE_AUDIO_BACKEND noemt een onbekende audio-backend.",
 	"audio_output_no_device": "Er is geen audio-uitvoerapparaat, dus op deze computer speelt niets af. De streams gaan door.",
 	"audio_output_not_found": "Het audio-uitvoerapparaat is er niet, dus op deze computer speelt niets af. De streams gaan door. Kies een apparaat in Lokale uitvoer.",

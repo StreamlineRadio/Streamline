@@ -59,7 +59,7 @@ const send = async <T>(
 	return value;
 };
 
-/** A W3C WebDriver session with the main window of the app, through tauri-driver. */
+/** A W3C WebDriver session with the main window of the app, through tauri-driver or WebKit's own driver. */
 export class Session {
 	readonly #url: string;
 
@@ -71,6 +71,16 @@ export class Session {
 	static async create(driverUrl: string, application: string, args: string[]): Promise<Session> {
 		const { sessionId } = await send<{ sessionId: string }>('POST', `${driverUrl}/session`, {
 			capabilities: { alwaysMatch: { 'tauri:options': { application, args } } }
+		});
+		return new Session(`${driverUrl}/session/${sessionId}`);
+	}
+
+	/** The same without tauri-driver, straight to the driver of WebKitGTK. */
+	static async createInWebKitGtk(driverUrl: string, application: string): Promise<Session> {
+		const { sessionId } = await send<{ sessionId: string }>('POST', `${driverUrl}/session`, {
+			capabilities: {
+				alwaysMatch: { 'webkitgtk:browserOptions': { binary: application, args: [] } }
+			}
 		});
 		return new Session(`${driverUrl}/session/${sessionId}`);
 	}

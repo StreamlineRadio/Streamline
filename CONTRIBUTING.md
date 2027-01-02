@@ -102,6 +102,8 @@ A PR into `main` needs these checks to pass before it can merge. The names are j
 
 The smoke test runs in `E2E (Linux)`. The streaming tests run in `Rust (Linux)` and `E2E (Linux)`.
 
+`Linux bundle` (`linux-bundle.yml`) builds [the AppImage for testing](./docs/linux-appimage.md) and tries it on clean systems. It only runs on PRs that change the packaging, so it isn't in the list.
+
 The same list is in the `main` ruleset on GitHub. If you rename or remove one of these jobs, or add a path filter to its workflow, change the ruleset too. Otherwise PRs wait for a check that never reports.
 
 ### UI text

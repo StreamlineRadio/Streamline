@@ -51,6 +51,7 @@ const listed = (overrides: Partial<ListedModule> = {}): ListedModule => ({
 	enabled: true,
 	hidden: false,
 	name: { en: 'Jingles', nl: 'Jingles en meer' },
+	title: { en: 'Jingles' },
 	author: 'Alice Radio',
 	version: '2.1.0',
 	sha256: 'ab',

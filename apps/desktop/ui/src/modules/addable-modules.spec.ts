@@ -9,6 +9,7 @@ const module = (overrides: Partial<ListedModule_Serialize> = {}): ListedModule_S
 	enabled: true,
 	hidden: false,
 	name: null,
+	title: null,
 	windowSize: size,
 	author: null,
 	version: null,
@@ -27,8 +28,8 @@ describe('the modules to add a window of', () => {
 	const modules = {
 		'streamline.local-output': module({ builtIn: true }),
 		'streamline.deck': module({ builtIn: true }),
-		'com.alice.jingles': module({ name: { en: 'Jingles', nl: 'Deuntjes' } }),
-		'com.bob.clock': module({ name: { en: 'Clock' } })
+		'com.alice.jingles': module({ title: { en: 'Jingles', nl: 'Deuntjes' } }),
+		'com.bob.clock': module({ title: { en: 'Clock' } })
 	};
 
 	it('are in the order of their names, in the language of the app', () => {
@@ -43,6 +44,21 @@ describe('the modules to add a window of', () => {
 		expect(addableModules({ 'streamline.deck': module() })).toEqual([
 			{ id: 'streamline.deck', name: 'Deck', size }
 		]);
+	});
+
+	it('have the title of their windows, with the name of the plugin behind it when two have the same', () => {
+		const withTitle = (title: string, name: string) =>
+			module({ title: { en: title }, name: { en: name } });
+
+		expect(
+			names({
+				'streamline.deck': module({ builtIn: true }),
+				'com.alice.turntable': withTitle('Deck', 'Turntable'),
+				'com.alice.jingles': withTitle('Player', 'Jingles'),
+				'com.bob.songs': withTitle('Songs', 'Song list'),
+				'com.carol.songs': withTitle('Songs', 'Songs')
+			})
+		).toEqual(['Deck', 'Deck (Turntable)', 'Player', 'Songs', 'Songs (Song list)']);
 	});
 
 	it('do not include one that is off, hidden or without a window', () => {

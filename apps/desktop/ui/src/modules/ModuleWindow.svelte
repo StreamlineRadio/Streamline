@@ -47,6 +47,7 @@
 		store.state(windowId, 'streamline:module@1') as ModuleState | undefined
 	);
 	const name = $derived(moduleState?.name && inLanguageOfApp(moduleState.name));
+	const title = $derived(moduleState?.title && inLanguageOfApp(moduleState.title));
 
 	const stopReason = $derived(
 		moduleState?.status === 'stopped' ? (moduleState.stopReason ?? 'failed') : null
@@ -165,7 +166,7 @@
 	{#key dialogs.current}
 		<ModuleDialog
 			opened={dialogs.current}
-			name={name ?? moduleId}
+			windowTitle={title ?? moduleId}
 			{windowId}
 			{moduleId}
 			{store}

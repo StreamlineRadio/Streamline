@@ -49,6 +49,8 @@ async function renderWindow(
 			run: isRunning ? 1 : null,
 			instanceId: isRunning ? 'jingles-1' : null,
 			name: null,
+			title: null,
+			windowName: null,
 			...state
 		};
 		onmessage({
@@ -362,7 +364,8 @@ describe('ModuleWindow', () => {
 		const running: Partial<ModuleState> = {
 			status: 'running',
 			available: true,
-			name: { en: 'Jingles', nl: 'Deuntjes' }
+			name: { en: 'Jingle player' },
+			title: { en: 'Jingles', nl: 'Deuntjes' }
 		};
 		const question = {
 			title: 'Delete',
@@ -371,7 +374,7 @@ describe('ModuleWindow', () => {
 			cancel: 'Keep'
 		};
 
-		/** The name of the module can be in another direction than its title. */
+		/** The title of its window comes first. It can be in another direction than that of the dialog. */
 		const titled = (title: string) => `\u{2068}Jingles\u{2069}: ${title}`;
 
 		beforeEach(() => vi.spyOn(document, 'hasFocus').mockReturnValue(true));
@@ -402,7 +405,7 @@ describe('ModuleWindow', () => {
 			return received;
 		}
 
-		it('asks the question of the module under its name, and gives the answer', async () => {
+		it('asks the question of the module under the title of its window, and gives the answer', async () => {
 			await renderWindow(running);
 			const received = await pageAsks(frame(), { id: 1, kind: 'ask', question });
 

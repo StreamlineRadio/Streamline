@@ -1,15 +1,19 @@
 <script lang="ts">
 	import { tick } from 'svelte';
+	import { isolated } from '../modules/shown-text';
 	import { m } from '../paraglide/messages.js';
+	import PluginTooltip from './PluginTooltip.svelte';
+	import { Pointing } from './pointing.svelte';
 
 	/**
 	 * The title in the title bar of a window, which also takes hold of it. A double click or Enter
-	 * turns it into a field for the name.
+	 * turns it into a field for the name. Pointing at it for a while tells which plugin the window is of.
 	 */
 	let {
 		title,
 		name,
 		moduleName,
+		pluginName,
 		onrename
 	}: {
 		/** What the title bar shows: the name of the module, and that of the window when it has one. */
@@ -18,11 +22,29 @@
 		name: string;
 		/** What a window without a name is called. */
 		moduleName: string;
+		/** Of a window that isn't of a built-in module. */
+		pluginName?: string;
 		onrename: (name: string) => void;
 	} = $props();
 
 	let isRenaming = $state(false);
 	let titleButton = $state<HTMLButtonElement>();
+	let titleText = $state<HTMLElement>();
+
+	const pointing = new Pointing();
+	const descriptionId = $props.id();
+	const plugin = $derived(
+		pluginName === undefined ? undefined : m.window_plugin({ name: isolated(pluginName) })
+	);
+	let isCut = $state(false);
+
+	// Again for a new title, as soon as the title bar has it.
+	$effect(() => {
+		if (!pointing.at || !titleText || !title) return;
+		// Not `scrollWidth`, which is rounded: the end can be cut off for less than a pixel.
+		const widthOf = (element: Element) => element.getBoundingClientRect().width;
+		isCut = widthOf(titleText) > widthOf(titleText.parentElement!);
+	});
 
 	const selectAll = (field: HTMLInputElement) => {
 		field.focus();
@@ -69,8 +91,9 @@
 	<button
 		bind:this={titleButton}
 		type="button"
-		class="min-w-0 flex-1 cursor-[inherit] truncate rounded-tl-lg px-3 text-left text-xs leading-8 font-medium text-primary-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:ring-inset"
-		title={m.window_rename_hint()}
+		class="min-w-0 flex-1 cursor-[inherit] rounded-tl-lg px-3 text-left text-xs leading-8 font-medium text-primary-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:ring-inset"
+		title={plugin ? undefined : m.window_rename_hint()}
+		aria-describedby={plugin && descriptionId}
 		data-drag-handle
 		ondblclick={() => (isRenaming = true)}
 		onclick={(event) => {
@@ -81,7 +104,22 @@
 			// The Enter that saved the name, while it is still held, doesn't open the field again.
 			if (event.key === 'Enter' && event.repeat) event.preventDefault();
 		}}
+		{@attach plugin !== undefined && pointing.attach}
 	>
-		<span class="cursor-text in-data-dragging:cursor-[inherit]">{title}</span>
+		<span class="block truncate">
+			<span
+				bind:this={titleText}
+				class="cursor-text in-data-dragging:cursor-[inherit]"
+				data-title-text
+			>
+				{title}
+			</span>
+		</span>
 	</button>
+	{#if plugin}
+		<span id={descriptionId} hidden>{plugin}. {m.window_rename_hint()}</span>
+		{#if pointing.at}
+			<PluginTooltip title={isCut ? title : undefined} {plugin} anchor={pointing.at} />
+		{/if}
+	{/if}
 {/if}

@@ -337,7 +337,7 @@ describe('renaming and minimizing module windows in the app', () => {
 			range.selectNodeContents(document.querySelector(arguments[0]));
 			const { x, y, width, height } = range.getBoundingClientRect();
 			return { x, y, width, height };`,
-			title
+			`${title} [data-title-text]`
 		);
 		const onText = { x: text.x + text.width / 2, y: text.y + text.height / 2 };
 		const besideText = { x: bar.x + bar.width - 8, y: onText.y };

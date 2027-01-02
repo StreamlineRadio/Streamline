@@ -860,6 +860,148 @@ describe('WindowManager', () => {
 		});
 	});
 
+	describe('pointing at the title of a window', () => {
+		const HINT = 'Double-click or press Enter to rename';
+		const box = () => screen.queryByRole('tooltip');
+		const lines = () => [...(box()?.children ?? [])].map((line) => line.textContent);
+
+		/** The title, in a title bar of 300 px wide with nothing next to it. */
+		async function titleOf(name: string, textWidth = 100) {
+			const button = (await windowTitled(name)).querySelector<HTMLElement>('[data-drag-handle]')!;
+			const at = (width: number) => () => new DOMRect(50, 20, width, 32);
+			button.getBoundingClientRect = at(300);
+			const [cut] = button.children;
+			cut.getBoundingClientRect = at(276);
+			cut.firstElementChild!.getBoundingClientRect = at(textWidth);
+			return button;
+		}
+
+		async function wait(ms: number) {
+			vi.advanceTimersByTime(ms);
+			await tick();
+		}
+
+		async function renderPlugin(textWidth?: number) {
+			activeLayout(instance('a', { moduleId: 'com.alice.jingles', title: 'Wide' }));
+			const ofPlugin = { pluginNameOf: () => 'Jingles' };
+			const { rerender } = render(WindowManager, ofPlugin);
+			return { rerender, title: await titleOf('Wide', textWidth) };
+		}
+
+		beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
+		afterEach(() => vi.useRealTimers());
+
+		it('shows the name of the plugin after 2 seconds, and how to rename, until the pointer leaves', async () => {
+			const { title } = await renderPlugin();
+			expect(title).not.toHaveAttribute('title');
+			expect(title).toHaveAccessibleDescription(`Plugin: \u2068Jingles\u2069. ${HINT}`);
+
+			await fireEvent.pointerEnter(title);
+			await wait(1900);
+			expect(box()).toBeNull();
+			await wait(200);
+			expect(lines()).toEqual(['Plugin: \u2068Jingles\u2069', HINT]);
+
+			await fireEvent.pointerLeave(title);
+			expect(box()).toBeNull();
+			await wait(5000);
+			expect(box()).toBeNull();
+		});
+
+		it('shows all of a title that is cut off first', async () => {
+			const { title } = await renderPlugin(280);
+
+			await fireEvent.pointerEnter(title);
+			await wait(2100);
+
+			expect(lines()).toEqual(['com.alice.jingles: Wide', 'Plugin: \u2068Jingles\u2069', HINT]);
+		});
+
+		it('goes on while the title changes, and shows the new one', async () => {
+			const { rerender, title } = await renderPlugin(280);
+			await fireEvent.pointerEnter(title);
+			await wait(1500);
+
+			await rerender({ titleOf: () => 'Player: Headphones' });
+			await wait(600);
+
+			expect(lines()[0]).toBe('Player: Headphones');
+			await rerender({ titleOf: () => 'Player: Speakers' });
+			expect(lines()[0]).toBe('Player: Speakers');
+		});
+
+		it.each([
+			['a press', () => fireEvent.pointerDown(document.body)],
+			['a key', () => fireEvent.keyDown(document.body, { key: 'Escape' })],
+			['another size of the app', () => fireEvent(window, new Event('resize'))]
+		])('ends with %s, also before it shows', async (_, interrupt) => {
+			const { title } = await renderPlugin();
+			await fireEvent.pointerEnter(title);
+			await wait(2100);
+
+			await interrupt();
+			expect(box()).toBeNull();
+			await fireEvent.pointerUp(document.body);
+			await fireEvent.pointerEnter(title);
+			await wait(1000);
+			await interrupt();
+			await wait(5000);
+
+			expect(box()).toBeNull();
+		});
+
+		it('does not show while the user drags the window', async () => {
+			const { title } = await renderPlugin();
+
+			await fireEvent.pointerDown(title);
+			await fireEvent.pointerEnter(title);
+			await wait(5000);
+
+			expect(box()).toBeNull();
+		});
+
+		it('shows it for the focus of the keyboard too, and not for that of a press', async () => {
+			const { title } = await renderPlugin();
+			const isFocusVisible = vi.spyOn(title, 'matches').mockReturnValue(false);
+			title.focus();
+			await wait(5000);
+			expect(box()).toBeNull();
+
+			title.blur();
+			isFocusVisible.mockReturnValue(true);
+			title.focus();
+			await wait(2100);
+			expect(lines()).toEqual(['Plugin: \u2068Jingles\u2069', HINT]);
+
+			title.blur();
+			await tick();
+			expect(box()).toBeNull();
+		});
+
+		it('is gone when the user renames the window or closes it', async () => {
+			const { title } = await renderPlugin();
+			await fireEvent.pointerEnter(title);
+			await wait(2100);
+
+			await fireEvent.dblClick(title);
+			expect(box()).toBeNull();
+			await wait(5000);
+			expect(box()).toBeNull();
+		});
+
+		it('leaves the window of a built-in module as it is', async () => {
+			activeLayout(instance('a'));
+			render(WindowManager, { pluginNameOf: () => undefined });
+			const title = await titleOf('Window a');
+			expect(title).toHaveAttribute('title', HINT);
+
+			await fireEvent.pointerEnter(title);
+			await wait(5000);
+
+			expect(box()).toBeNull();
+		});
+	});
+
 	describe('minimizing a window', () => {
 		const inFocusOf = new Map<string, () => boolean>();
 		const showIn = new Map<string, ShowToast>();
@@ -1302,7 +1444,8 @@ describe('WindowManager', () => {
 			const title = screen.getByText('Deck: Window a').closest<HTMLElement>('[data-drag-handle]')!;
 			expect(title.compareDocumentPosition(icon)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
 			expect(icon.compareDocumentPosition(gear)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-			expect(title).toHaveClass('min-w-0', 'flex-1', 'truncate');
+			expect(title).toHaveClass('min-w-0', 'flex-1');
+			expect(title.firstElementChild).toHaveClass('truncate');
 			expect(icon.closest('.shrink-0')).not.toContainElement(gear);
 		});
 

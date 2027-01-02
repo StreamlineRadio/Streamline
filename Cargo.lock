@@ -5573,6 +5573,7 @@ dependencies = [
  "audioadapter-buffers",
  "flac-codec",
  "getrandom 0.4.4",
+ "jiff",
  "libc",
  "md5",
  "mp3lame-encoder",

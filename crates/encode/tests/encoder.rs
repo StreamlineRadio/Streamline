@@ -273,7 +273,7 @@ fn an_encoder_recovers_until_there_is_output_also_in_the_next_file() {
     });
     let rotation = Rotation {
         every: Some(Duration::from_secs(1)),
-        max_bytes: None,
+        ..Rotation::default()
     };
     let (sender, statuses) = mpsc::channel();
     let (_encoder, mut writer, _reader) =

@@ -130,7 +130,7 @@ fn no_sound_is_lost_between_two_files() {
     });
     let rotation = Rotation {
         every: Some(Duration::from_millis(500)),
-        max_bytes: None,
+        ..Rotation::default()
     };
     // It gets higher all the time, so sound in the wrong place shows.
     let sweep: Vec<f32> = (0..3 * FILE)

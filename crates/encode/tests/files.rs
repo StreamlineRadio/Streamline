@@ -4,13 +4,17 @@
 use std::f32::consts::TAU;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use jiff::ToSpan;
+use jiff::civil::{DateTime, date};
+use jiff::tz::TimeZone;
 use streamline_encode::{
     BitrateMode, ByteReader, Codec, CodecError, Encoder, EncoderState, EncoderStatus, FlacCodec,
-    MakeCodec, Mp3Codec, OpusCodec, PcmFormat, Rotation, StreamTags, VorbisCodec,
+    MakeCodec, Mp3Codec, OpusCodec, PcmFormat, PcmWriter, Rotation, StreamTags, VorbisCodec,
 };
 use streamline_media::{Deck, DeckEvent};
 
@@ -74,7 +78,7 @@ fn formats() -> [(&'static str, MakeCodec, f32); 4] {
 
 /// Encodes in one go, and returns the reader and the last status.
 fn encode(make_codec: MakeCodec, rotation: Rotation, pcm: &[f32]) -> (ByteReader, EncoderStatus) {
-    let (sender, statuses) = std::sync::mpsc::channel();
+    let (sender, statuses) = mpsc::channel();
     let (encoder, mut writer, reader) = Encoder::start_files(make_codec, rotation, move |status| {
         sender.send(status).unwrap();
     })
@@ -101,6 +105,18 @@ fn files(reader: &mut ByteReader) -> Vec<(Vec<u8>, bool)> {
         files.push((file, header.is_some()));
         if !reader.next_file() {
             return files;
+        }
+    }
+}
+
+/// When each file starts, as the encoder says it.
+fn file_starts(reader: &mut ByteReader) -> Vec<DateTime> {
+    let mut starts = Vec::new();
+    loop {
+        while reader.pop().is_some() {}
+        starts.push(reader.file_start());
+        if !reader.next_file() {
+            return starts;
         }
     }
 }
@@ -173,7 +189,7 @@ fn files_of_a_fixed_time_follow_each_other_without_a_gap() {
     for (extension, make_codec, most_error_db) in formats() {
         let rotation = Rotation {
             every: Some(every),
-            max_bytes: None,
+            ..Rotation::default()
         };
         let (mut reader, status) = encode(make_codec, rotation, &pcm);
 
@@ -216,7 +232,7 @@ fn files_at_another_sample_rate_are_cut_from_the_same_audio() {
     let whole = samples(Rotation::default());
     let cut = samples(Rotation {
         every: Some(Duration::from_millis(500)),
-        max_bytes: None,
+        ..Rotation::default()
     });
 
     let lengths: Vec<usize> = cut.iter().map(Vec::len).collect();
@@ -286,8 +302,8 @@ fn no_file_gets_larger_than_the_limit_and_nothing_is_lost_between_them() {
         let (mut reader, _) = encode_long(
             make_codec,
             Rotation {
-                every: None,
                 max_bytes: Some(max_bytes),
+                ..Rotation::default()
             },
             &pcm,
         );
@@ -308,13 +324,57 @@ fn no_file_gets_larger_than_the_limit_and_nothing_is_lost_between_them() {
     }
 }
 
+/// A second of a low bitrate is less than what the codec still holds back, and its last frames.
+#[test]
+fn no_file_of_a_low_bitrate_gets_larger_than_the_limit() {
+    let in_mpeg_2 = PcmFormat {
+        sample_rate: 22_050,
+        channels: 2,
+    };
+    // Silence and noise in turns, so there is always noise that the codec didn't expect.
+    let mut pcm = noise(6 * 48_000);
+    for silence in pcm.chunks_mut(2 * 48_000).step_by(2) {
+        silence.fill(0.0);
+    }
+    let makers: [(&str, u64, MakeCodec); 2] = [
+        (
+            "mp3",
+            4_500,
+            maker(move || Mp3Codec::for_file(8, BitrateMode::Constant, in_mpeg_2)),
+        ),
+        (
+            "ogg",
+            13_000,
+            maker(|| VorbisCodec::new(32, STEREO_48_KHZ, StreamTags::default())),
+        ),
+    ];
+    for (extension, max_bytes, make_codec) in makers {
+        let rotation = Rotation {
+            max_bytes: Some(max_bytes),
+            ..Rotation::default()
+        };
+        let (mut reader, _) = encode_long(make_codec, rotation, &pcm);
+
+        let sizes: Vec<usize> = files(&mut reader)
+            .iter()
+            .map(|(file, _)| file.len())
+            .collect();
+
+        assert!(sizes.len() > 1, "{extension}: {sizes:?}");
+        assert!(
+            sizes.iter().all(|&size| size as u64 <= max_bytes),
+            "{extension}: {sizes:?}"
+        );
+    }
+}
+
 /// Like [`encode`], for more audio than the ring to the encoder holds.
 fn encode_long(
     make_codec: MakeCodec,
     rotation: Rotation,
     pcm: &[f32],
 ) -> (ByteReader, EncoderStatus) {
-    let (sender, statuses) = std::sync::mpsc::channel();
+    let (sender, statuses) = mpsc::channel();
     let (encoder, mut writer, reader) = Encoder::start_files(make_codec, rotation, move |status| {
         sender.send(status).unwrap();
     })
@@ -341,6 +401,7 @@ fn a_file_has_audio_however_small_the_limits_are() {
     let rotation = Rotation {
         every: Some(Duration::ZERO),
         max_bytes: Some(0),
+        ..Rotation::default()
     };
     let pcm = sweep(3);
 
@@ -410,7 +471,7 @@ fn after_a_full_ring_the_files_that_are_left_play() {
     for (extension, mut make_codec, _) in formats() {
         let rotation = Rotation {
             every: Some(Duration::from_millis(100)),
-            max_bytes: None,
+            ..Rotation::default()
         };
         let make_codec = Box::new(move || -> Result<Box<dyn Codec>, CodecError> {
             Ok(Box::new(InASmallRing(make_codec()?)))
@@ -447,7 +508,7 @@ fn after_a_full_ring_the_files_that_are_left_play() {
 fn the_next_file_keeps_the_title_of_the_stream() {
     let rotation = Rotation {
         every: Some(Duration::from_millis(500)),
-        max_bytes: None,
+        ..Rotation::default()
     };
     let (encoder, mut writer, mut reader) = Encoder::start_files(
         maker(|| OpusCodec::new(64, STEREO_48_KHZ, StreamTags::default())),
@@ -492,4 +553,317 @@ fn an_mp3_of_a_low_bitrate_plays_as_what_went_in() {
         let error_db = error_db(&played, &pcm);
         assert!(error_db < -20.0, "{bitrate_kbps} kbps: {error_db} dB");
     }
+}
+
+fn at(hour: i8, minute: i8, second: i8, millisecond: i32) -> DateTime {
+    date(2027, 1, 2).at(hour, minute, second, 1_000_000 * millisecond)
+}
+
+/// A new file at every multiple of this many seconds since midnight.
+fn on_the_clock(seconds: u64) -> Rotation {
+    Rotation {
+        every: Some(Duration::from_secs(seconds)),
+        on_the_clock: true,
+        max_bytes: None,
+    }
+}
+
+/// Like [`encode`], on a computer where the last sample comes in at `now`.
+fn encode_until(
+    now: DateTime,
+    make_codec: MakeCodec,
+    rotation: Rotation,
+    pcm: &[f32],
+) -> ByteReader {
+    let clock = Box::new(move || now.to_zoned_datetime(TimeZone::UTC).unwrap());
+    let (encoder, mut writer, reader) =
+        Encoder::start_files_with_clock(make_codec, rotation, clock, |_| {}).unwrap();
+    writer.push(pcm);
+    drop(encoder);
+    reader
+}
+
+#[test]
+fn files_on_the_clock_follow_each_other_without_a_gap() {
+    let pcm = sweep(FRAMES);
+    // 1.5 seconds from 14:59:58.75.
+    let now = at(15, 0, 0, 250);
+    let cuts = [0, 12_000, 60_000, FRAMES];
+    for (extension, make_codec, most_error_db) in formats() {
+        let mut reader = encode_until(now, make_codec, on_the_clock(1), &pcm);
+
+        let files = files(&mut reader);
+
+        assert_eq!(files.len(), 3, "{extension}");
+        for (index, (file, _)) in files.iter().enumerate() {
+            let expected = &pcm[2 * cuts[index]..2 * cuts[index + 1]];
+            let played = play_bytes(extension, file);
+            assert_eq!(played.len(), expected.len(), "{extension} {index}");
+            let error_db = error_db(&played, expected);
+            assert!(
+                error_db < most_error_db,
+                "{extension} {index}: {error_db} dB"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_knows_when_it_starts() {
+    let pcm = sweep(FRAMES);
+    let now = at(15, 0, 0, 250);
+    let starts = |rotation| {
+        let codec = maker(|| FlacCodec::new(STEREO_48_KHZ));
+        file_starts(&mut encode_until(now, codec, rotation, &pcm))
+    };
+
+    let first = at(14, 59, 58, 750);
+    assert_eq!(starts(Rotation::default()), [first]);
+    assert_eq!(
+        starts(on_the_clock(1)),
+        [first, at(14, 59, 59, 0), at(15, 0, 0, 0)]
+    );
+    let from_the_start = Rotation {
+        every: Some(Duration::from_millis(500)),
+        ..Rotation::default()
+    };
+    assert_eq!(
+        starts(from_the_start),
+        [first, at(14, 59, 59, 250), at(14, 59, 59, 750)]
+    );
+}
+
+/// The resampler still has the audio of the mark when the encoder finds it.
+#[test]
+fn files_on_the_clock_at_another_sample_rate_are_cut_from_the_same_audio() {
+    let pcm = sweep(FRAMES);
+    for (sample_rate, lengths) in [
+        (44_100, [11_025, 44_100, 11_025]),
+        (32_000, [8_000, 32_000, 8_000]),
+        // 5,512.5 samples to the first mark.
+        (22_050, [5_513, 22_050, 5_512]),
+    ] {
+        let format = PcmFormat {
+            sample_rate,
+            channels: 1,
+        };
+        let samples = |rotation| {
+            let codec = maker(move || FlacCodec::new(format));
+            let mut reader = encode_until(at(15, 0, 0, 250), codec, rotation, &pcm);
+            let files = files(&mut reader);
+            files
+                .iter()
+                .map(|(file, _)| flac_samples(file))
+                .collect::<Vec<_>>()
+        };
+
+        let whole = samples(Rotation::default());
+        let cut = samples(on_the_clock(1));
+
+        let cut_lengths: Vec<usize> = cut.iter().map(Vec::len).collect();
+        assert_eq!(cut_lengths, lengths, "{sample_rate} Hz");
+        assert!(cut.concat() == whole[0], "{sample_rate} Hz");
+    }
+}
+
+#[test]
+fn a_size_limit_works_together_with_the_clock() {
+    let pcm = noise(FRAMES);
+    for max_bytes in [340_000, 400_000, 500_000] {
+        let rotation = Rotation {
+            max_bytes: Some(max_bytes),
+            ..on_the_clock(1)
+        };
+        let codec = maker(|| FlacCodec::new(STEREO_48_KHZ));
+        let mut reader = encode_until(at(15, 0, 0, 250), codec, rotation, &pcm);
+
+        let files = files(&mut reader);
+
+        assert!(files.len() > 3, "{max_bytes} bytes");
+        let mut frames = 0;
+        let mut ends = Vec::new();
+        let mut samples = Vec::new();
+        for (file, _) in files {
+            assert!(file.len() as u64 <= max_bytes, "{max_bytes} bytes");
+            let in_file = flac_samples(&file);
+            frames += in_file.len() / 2;
+            ends.push(frames);
+            samples.extend(in_file);
+        }
+        assert!(ends.contains(&12_000), "{max_bytes} bytes: {ends:?}");
+        assert!(ends.contains(&60_000), "{max_bytes} bytes: {ends:?}");
+        let expected: Vec<i32> = pcm.iter().map(|sample| to_24_bits(*sample)).collect();
+        assert!(samples == expected, "{max_bytes} bytes");
+    }
+}
+
+/// As symphonia gives it: the high bits of 32.
+fn to_24_bits(sample: f32) -> i32 {
+    ((sample * (1 << 23) as f32).round() as i32) << 8
+}
+
+/// Counts the samples that it gets, and takes none while it is closed.
+struct Watched {
+    codec: FlacCodec,
+    samples: Arc<AtomicUsize>,
+    is_closed: Arc<AtomicBool>,
+}
+
+impl Codec for Watched {
+    fn pcm_format(&self) -> PcmFormat {
+        self.codec.pcm_format()
+    }
+
+    fn takes_audio(&mut self) -> Result<bool, CodecError> {
+        Ok(!self.is_closed.load(Ordering::Acquire))
+    }
+
+    fn bitrate_kbps(&self) -> u32 {
+        self.codec.bitrate_kbps()
+    }
+
+    fn encode(&mut self, pcm: &[f32], out: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.codec.encode(pcm, out)?;
+        self.samples.fetch_add(pcm.len(), Ordering::Release);
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.codec.finish(out)
+    }
+}
+
+/// An encoder on a computer with a clock that a test sets.
+struct OnAClock {
+    encoder: Encoder,
+    writer: PcmWriter,
+    reader: ByteReader,
+    now: Arc<Mutex<DateTime>>,
+    samples: Arc<AtomicUsize>,
+    is_closed: Arc<AtomicBool>,
+}
+
+impl OnAClock {
+    /// The codec takes no audio while it `is_closed`.
+    fn new(rotation: Rotation, is_closed: bool) -> Self {
+        let now = Arc::new(Mutex::new(DateTime::default()));
+        let samples = Arc::<AtomicUsize>::default();
+        let is_closed = Arc::new(AtomicBool::new(is_closed));
+        let make_codec = {
+            let (samples, is_closed) = (Arc::clone(&samples), Arc::clone(&is_closed));
+            maker(move || {
+                Ok(Watched {
+                    codec: FlacCodec::new(STEREO_48_KHZ)?,
+                    samples: Arc::clone(&samples),
+                    is_closed: Arc::clone(&is_closed),
+                })
+            })
+        };
+        let clock = Arc::clone(&now);
+        let (encoder, writer, reader) = Encoder::start_files_with_clock(
+            make_codec,
+            rotation,
+            Box::new(move || {
+                let now = *clock.lock().unwrap();
+                now.to_zoned_datetime(TimeZone::UTC).unwrap()
+            }),
+            |_| {},
+        )
+        .unwrap();
+        Self {
+            encoder,
+            writer,
+            reader,
+            now,
+            samples,
+            is_closed,
+        }
+    }
+
+    /// The last of `pcm` comes in at `now`.
+    fn push(&mut self, pcm: &[f32], now: DateTime) {
+        *self.now.lock().unwrap() = now;
+        self.writer.push(pcm);
+    }
+
+    /// Waits until the codec has this many samples.
+    fn wait_for(&self, samples: usize) {
+        let deadline = Instant::now() + WAIT;
+        while self.samples.load(Ordering::Acquire) < samples {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The moment that every file starts, and its samples.
+    fn stop(mut self) -> Vec<(DateTime, Vec<i32>)> {
+        drop(self.encoder);
+        let mut files = Vec::new();
+        loop {
+            let mut file = Vec::new();
+            while let Some(chunk) = self.reader.pop() {
+                file.extend(chunk);
+            }
+            files.push((self.reader.file_start(), flac_samples(&file)));
+            if !self.reader.next_file() {
+                return files;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_is_set_loses_no_audio_and_moves_the_next_file() {
+    let pcm = sweep(2 * 48_000);
+    let (before, after) = pcm.split_at(pcm.len() / 2);
+    let mut recording = OnAClock::new(on_the_clock(3_600), false);
+    recording.push(before, at(15, 0, 0, 250));
+    recording.wait_for(before.len());
+
+    // An hour back, where it was 15:00:01.25.
+    recording.push(after, at(14, 0, 1, 250));
+
+    let files = recording.stop();
+    let starts: Vec<(DateTime, usize)> = files
+        .iter()
+        .map(|(start, samples)| (*start, samples.len() / 2))
+        .collect();
+    assert_eq!(
+        starts,
+        [
+            (at(14, 59, 59, 250), 36_000),
+            (at(15, 0, 0, 0), 12_000),
+            // The new time starts here, and 14:00 was less than half a second ago.
+            (at(14, 0, 0, 250), 48_000),
+        ]
+    );
+    let samples: Vec<i32> = files.into_iter().flat_map(|(_, samples)| samples).collect();
+    let expected: Vec<i32> = pcm.iter().map(|sample| to_24_bits(*sample)).collect();
+    assert!(samples == expected);
+}
+
+#[test]
+fn an_encoder_that_fell_behind_cuts_at_the_mark_in_what_is_left() {
+    let pcm = sweep(3 * 48_000);
+    let mut recording = OnAClock::new(on_the_clock(3_600), true);
+    for (second, block) in pcm.chunks(2 * 48_000).enumerate() {
+        recording.push(block, at(14, 59, 58, 400) + (second as i64 + 1).seconds());
+    }
+    recording.is_closed.store(false, Ordering::Release);
+
+    let files = recording.stop();
+
+    // The ring holds 2 seconds, so the first one is gone.
+    let expected: Vec<i32> = pcm[2 * 48_000..]
+        .iter()
+        .map(|sample| to_24_bits(*sample))
+        .collect();
+    let (before, after) = expected.split_at(2 * 28_800);
+    assert!(
+        files
+            == [
+                (at(14, 59, 59, 400), before.to_vec()),
+                (at(15, 0, 0, 0), after.to_vec()),
+            ]
+    );
 }

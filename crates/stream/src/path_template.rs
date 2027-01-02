@@ -1,9 +1,11 @@
 //! Where the files of a recording go. The user gives a template, like
 //! `~/Music/recording-{date}-{time}.{format}`, which every file fills in when it starts.
 
-use std::env;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
+use jiff::ZonedDateTime;
 use jiff::civil::DateTime;
 
 /// The tokens that every file fills in: the date and the time it starts, on the clock of the
@@ -55,6 +57,20 @@ pub fn compose_path_template(folder: &str, filename: &str) -> String {
     let folder = folder.strip_suffix('/').unwrap_or(folder);
     let separator = if folder.is_empty() { "" } else { "/" };
     format!("{folder}{separator}{filename}.{FORMAT}")
+}
+
+/// The path that a file started now would get, with the number after its name when it needs one.
+/// Nothing is made for it. `None` when the template doesn't say from the root on where the folder
+/// is, and a recording would fail.
+pub fn path_of_new_file(template: &str, extension: &'static str) -> Option<PathBuf> {
+    let now = ZonedDateTime::now().datetime();
+    let (path, _) = FilePath::new(template, extension, now)?.first_free(|path| {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+            Err(_) => Ok(()),
+        }
+    });
+    Some(path)
 }
 
 /// Where one file goes.
@@ -120,6 +136,22 @@ impl FilePath {
         let mut folder = self.folder.clone();
         folder.extend(&self.subfolders);
         folder
+    }
+
+    /// Has `make` try the names in turn, until it doesn't say [`ErrorKind::AlreadyExists`]. Gives
+    /// the path that it tried last, and what it said there.
+    pub(crate) fn first_free<T>(
+        &self,
+        mut make: impl FnMut(&Path) -> io::Result<T>,
+    ) -> (PathBuf, io::Result<T>) {
+        let mut number = 1;
+        loop {
+            let path = self.numbered(number);
+            match make(&path) {
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => number += 1,
+                made => return (path, made),
+            }
+        }
     }
 
     /// The path of the first file with this name (`number` 1), or of a later one: `show.mp3`,

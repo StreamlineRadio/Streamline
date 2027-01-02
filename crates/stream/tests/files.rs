@@ -9,12 +9,17 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use jiff::ZonedDateTime;
+use jiff::civil::date;
+use jiff::tz::TimeZone;
 use streamline_encode::{
-    BitrateMode, Codec, CodecError, Encoder, EncoderStatus, FlacCodec, MakeCodec, Mp3Codec,
+    BitrateMode, Clock, Codec, CodecError, Encoder, EncoderStatus, FlacCodec, MakeCodec, Mp3Codec,
     OpusCodec, PcmFormat, PcmWriter, Rotation, StreamTags, VorbisCodec,
 };
 use streamline_media::{Deck, DeckEvent};
-use streamline_stream::{Disk, FileError, FileOutput, FileStatus, OutputFile, RealDisk};
+use streamline_stream::{
+    Disk, FileError, FileOutput, FileStatus, OutputFile, RealDisk, path_of_new_file,
+};
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -53,7 +58,7 @@ fn flac() -> MakeCodec {
 fn every(milliseconds: u64) -> Rotation {
     Rotation {
         every: Some(Duration::from_millis(milliseconds)),
-        max_bytes: None,
+        ..Rotation::default()
     }
 }
 
@@ -77,30 +82,46 @@ impl Recording {
         make_codec: MakeCodec,
         rotation: Rotation,
     ) -> Self {
-        Self::begin(make_codec, rotation, |reader, on_status| {
+        let clock = Box::new(ZonedDateTime::now);
+        Self::begin(make_codec, rotation, clock, |reader, on_status| {
             FileOutput::start(text(template), extension, reader, on_status)
         })
     }
 
-    fn on(disk: impl Disk, template: &Path, make_codec: MakeCodec) -> Self {
-        Self::begin(make_codec, Rotation::default(), |reader, on_status| {
-            FileOutput::start_on(disk, text(template), "flac", reader, on_status)
+    /// In 24-bit FLAC, on a computer with this clock.
+    fn on_a_clock(template: &Path, rotation: Rotation, clock: Clock) -> Self {
+        Self::begin(flac(), rotation, clock, |reader, on_status| {
+            FileOutput::start(text(template), "flac", reader, on_status)
         })
+    }
+
+    fn on(disk: impl Disk, template: &Path, make_codec: MakeCodec) -> Self {
+        let clock = Box::new(ZonedDateTime::now);
+        Self::begin(
+            make_codec,
+            Rotation::default(),
+            clock,
+            |reader, on_status| {
+                FileOutput::start_on(disk, text(template), "flac", reader, on_status)
+            },
+        )
     }
 
     fn begin(
         make_codec: MakeCodec,
         rotation: Rotation,
+        clock: Clock,
         start: impl FnOnce(
             streamline_encode::ByteReader,
             Box<dyn FnMut(FileStatus) + Send>,
         ) -> io::Result<FileOutput>,
     ) -> Self {
         let (encoder_sender, encoder_statuses) = mpsc::channel();
-        let (encoder, pcm, reader) = Encoder::start_files(make_codec, rotation, move |status| {
-            let _ = encoder_sender.send(status);
-        })
-        .unwrap();
+        let (encoder, pcm, reader) =
+            Encoder::start_files_with_clock(make_codec, rotation, clock, move |status| {
+                let _ = encoder_sender.send(status);
+            })
+            .unwrap();
         let (sender, files) = mpsc::channel();
         let output = start(
             reader,
@@ -129,6 +150,18 @@ impl Recording {
             self.encoder_statuses.try_iter().last().unwrap(),
         )
     }
+
+    /// Like [`Recording::stop`], for one that went well: gives the files.
+    fn paths(self) -> Vec<PathBuf> {
+        self.stop()
+            .0
+            .into_iter()
+            .map(|status| match status {
+                FileStatus::Writing(path) => path,
+                failed => panic!("{failed:?}"),
+            })
+            .collect()
+    }
 }
 
 fn text(path: &Path) -> String {
@@ -145,14 +178,7 @@ fn record(
 ) -> Vec<PathBuf> {
     let mut recording = Recording::rotate(template, extension, make_codec, rotation);
     recording.pcm.push(pcm);
-    let (statuses, _) = recording.stop();
-    statuses
-        .into_iter()
-        .map(|status| match status {
-            FileStatus::Writing(path) => path,
-            failed => panic!("{failed:?}"),
-        })
-        .collect()
+    recording.paths()
 }
 
 fn names(folder: &Path) -> Vec<String> {
@@ -249,6 +275,70 @@ fn the_files_together_are_the_audio_that_went_in() {
     assert!(played == pcm);
 }
 
+fn at(hour: i8, minute: i8, second: i8, millisecond: i32) -> ZonedDateTime {
+    let time = date(2027, 1, 2).at(hour, minute, second, 1_000_000 * millisecond);
+    time.to_zoned_datetime(TimeZone::UTC).unwrap()
+}
+
+fn on_the_clock(seconds: u64) -> Rotation {
+    Rotation {
+        every: Some(Duration::from_secs(seconds)),
+        on_the_clock: true,
+        ..Rotation::default()
+    }
+}
+
+/// The names come from the clock of the encoder, and not from when the disk gets the file.
+#[test]
+fn a_file_has_the_time_in_its_name_that_its_audio_starts() {
+    let folder = tempfile::tempdir().unwrap();
+    let template = folder.path().join("{date}/show {time}");
+    let now = || at(0, 0, 0, 250);
+    let mut recording = Recording::on_a_clock(&template, on_the_clock(1), Box::new(now));
+
+    // 1.5 seconds up to now.
+    recording.pcm.push(&sweep(72_000));
+
+    let names = [
+        "2027-01-01/show 23-59-58.flac",
+        "2027-01-01/show 23-59-59.flac",
+        "2027-01-02/show 00-00-00.flac",
+    ];
+    assert_eq!(
+        recording.paths(),
+        names.map(|name| folder.path().join(name))
+    );
+}
+
+#[test]
+fn a_clock_that_is_set_back_overwrites_no_file_and_loses_no_audio() {
+    let folder = tempfile::tempdir().unwrap();
+    let template = folder.path().join("show {time}");
+    // The encoder looks at the clock with every block. All of the audio is in the ring from the
+    // start, so the last of the 1.5 seconds is from now each time.
+    let mut looks = 0;
+    let clock = move || {
+        looks += 1;
+        match looks {
+            ..=4 => at(2, 0, 1, 500),
+            5..=8 => at(2, 30, 0, 0),
+            _ => at(2, 0, 0, 500),
+        }
+    };
+    let mut recording = Recording::on_a_clock(&template, on_the_clock(3_600), Box::new(clock));
+    let pcm = sweep(72_000);
+
+    recording.pcm.push(&pcm);
+
+    let paths = recording.paths();
+    let names = ["show 02-00-00.flac", "show 02-00-00 (2).flac"];
+    assert_eq!(paths, names.map(|name| folder.path().join(name)));
+    let played = paths.iter().map(|path| play(path)).collect::<Vec<_>>();
+    // The second one starts half a second before the end.
+    assert_eq!(played[1].len(), 2 * 24_000);
+    assert!(played.concat() == pcm);
+}
+
 #[test]
 fn a_file_that_exists_is_never_overwritten() {
     let folder = tempfile::tempdir().unwrap();
@@ -269,6 +359,45 @@ fn a_file_that_exists_is_never_overwritten() {
         let kept = fs::read_to_string(folder.path().join(name)).unwrap();
         assert_eq!(kept, "an older show");
     }
+}
+
+#[test]
+fn the_path_of_a_new_file_is_known_before_there_is_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let template = text(&folder.path().join("{format}/show"));
+    let path = |name| Some(folder.path().join("flac").join(name));
+
+    assert_eq!(path_of_new_file(&template, "flac"), path("show.flac"));
+    assert!(names(folder.path()).is_empty(), "no folder is made");
+
+    for name in ["show.flac", "show (2).flac", "show (3).flac"] {
+        assert_eq!(path_of_new_file(&template, "flac"), path(name));
+        let recorded = record(
+            Path::new(&template),
+            "flac",
+            flac(),
+            Rotation::default(),
+            &sweep(1_000),
+        );
+        assert_eq!(recorded, [path(name).unwrap()]);
+    }
+    assert_eq!(path_of_new_file("show.{format}", "flac"), None);
+}
+
+/// The name is taken, though there is nothing to read.
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_nowhere_takes_a_name_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let template = folder.path().join("show");
+    std::os::unix::fs::symlink("nowhere", folder.path().join("show.flac")).unwrap();
+
+    let path = path_of_new_file(&text(&template), "flac").unwrap();
+
+    assert_eq!(path, folder.path().join("show (2).flac"));
+    let pcm = sweep(1_000);
+    let recorded = record(&template, "flac", flac(), Rotation::default(), &pcm);
+    assert_eq!(recorded, [path]);
 }
 
 #[test]

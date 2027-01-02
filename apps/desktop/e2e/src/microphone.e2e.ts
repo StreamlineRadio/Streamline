@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
@@ -41,6 +42,21 @@ const instance = (id: string, moduleId: string, place: object, settings: object 
 	...place,
 	settingsJson: JSON.stringify(settings)
 });
+
+/** Everything that the line under the list can say, in every language. */
+const statusTexts = async (): Promise<string[]> => {
+	const perLanguage = ['en', 'nl'].map(async (language) => {
+		const file = new URL(
+			`../../../../modules/microphone/messages/${language}.json`,
+			import.meta.url
+		);
+		const messages = JSON.parse(await readFile(file, 'utf8')) as Record<string, string>;
+		return Object.entries(messages)
+			.filter(([key]) => /^microphone_(status_|unheard_|no_engine$)/.test(key))
+			.map(([, text]) => text);
+	});
+	return (await Promise.all(perLanguage)).flat();
+};
 
 const hasSoundServer = await canRunSoundServer();
 
@@ -338,13 +354,34 @@ describe('the window of a microphone', { skip: !hasSoundServer }, () => {
 
 		await waitUntil('the second window to say so', async () =>
 			(await textOf('[data-window-id="microphone-b"] [role="status"]')).includes(
-				"This microphone doesn't open. Another window may use it."
+				"Doesn't open. Another window may use it."
 			)
 		);
 		assert.equal(
 			await textOf('[data-window-id="microphone-b"] [data-title-text]'),
 			`Microphone: ${DESK}`
 		);
+	});
+
+	it('has room for every text of the line under the list, and moves nothing for any', async () => {
+		const texts = await statusTexts();
+		assert.notEqual(texts.length, 0);
+		const tooLong = texts.join(' ');
+		const before = await places();
+		const cutOff: string[] = [];
+
+		for (const text of ['', ...texts, tooLong]) {
+			const isWhole = await run<boolean>(
+				`const line = document.querySelector(arguments[0]);
+				line.textContent = arguments[1];
+				return line.scrollHeight <= line.clientHeight && line.scrollWidth <= line.clientWidth;`,
+				STATUS,
+				text
+			);
+			if (!isWhole) cutOff.push(text);
+			await assertNothingMoved(before);
+		}
+		assert.deepEqual(cutOff, [tooLong]);
 	});
 
 	for (const [size, place] of [
@@ -393,7 +430,7 @@ describe('the window of a microphone', { skip: !hasSoundServer }, () => {
 	it('says why the user does not hear himself, and no longer once he can', async () => {
 		const settings = { deviceId: `pipewire:${DESK}`, selfMonitor: true };
 		await showLayout({}, settings);
-		await waitForStatus("You don't hear yourself: there is no Local Output.");
+		await waitForStatus("No Local Output, so you don't hear yourself.");
 
 		const localOutput = instance('output-a', 'streamline.local-output', { x: 400, zIndex: 2 });
 		await showLayout({}, settings, [localOutput]);

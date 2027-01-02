@@ -175,9 +175,10 @@
 			/>
 		</div>
 
+		<!-- It always has the place of two lines, or of one in a low window, so nothing moves with its text. -->
 		<p
 			class={[
-				'h-4 shrink-0 truncate text-xs',
+				'line-clamp-2 h-8 shrink-0 text-xs [@container(max-height:14rem)]:block [@container(max-height:14rem)]:h-4 [@container(max-height:14rem)]:truncate',
 				problem ? 'text-warning-300' : isLive ? 'font-semibold text-danger-300' : 'text-primary-300'
 			]}
 			title={statusText}

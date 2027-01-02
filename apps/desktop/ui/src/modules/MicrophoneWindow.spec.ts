@@ -176,8 +176,8 @@ describe('MicrophoneWindow', () => {
 		const heard = edge('monitor', 'output-a', 'in');
 
 		it.each<[string, object, unknown[], string]>([
-			['there is no Local Output', {}, [onAir], 'there is no Local Output'],
-			['the one he picked is closed', { monitorOutput: 'x' }, [onAir], 'is closed']
+			['there is no Local Output', {}, [onAir], 'No Local Output, so'],
+			['the one he picked is closed', { monitorOutput: 'x' }, [onAir], 'Local Output closed']
 		])('says that %s', async (_what, settings, edges, text) => {
 			renderWindow(await connectedStore(edges), { selfMonitor: true, ...settings });
 
@@ -188,7 +188,7 @@ describe('MicrophoneWindow', () => {
 			const store = await connectedStore([onAir, heard], output('missing'));
 			renderWindow(store, { selfMonitor: true });
 
-			expect(screen.getByRole('status')).toHaveTextContent('that Local Output has no device');
+			expect(screen.getByRole('status')).toHaveTextContent('Local Output has no device');
 		});
 
 		it('says nothing of it when he can, and before the host has connected the window', async () => {

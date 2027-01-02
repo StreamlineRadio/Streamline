@@ -259,9 +259,9 @@ describe('The status', () => {
 		['Live until you click "Locked".', { microphone: locked }],
 		['Opening the microphone.', { microphone: { ...open, status: 'opening' } }],
 		['Microphone missing.', { microphone: missing, devices: [] }],
-		["This microphone doesn't open. Another window may use it.", { microphone: missing }],
+		["Doesn't open. Another window may use it.", { microphone: missing }],
 		['Live, but the microphone is missing.', { microphone: { ...missing, isLive: true } }],
-		['There is no microphone.', { microphone: noDevice, devices: [] }],
+		['No microphone.', { microphone: noDevice, devices: [] }],
 		['No access to the microphone.', { microphone: { ...open, status: 'denied' } }],
 		["No audio engine, so you can't talk here.", { microphone: undefined, hasEngine: false }],
 		['', { microphone: undefined }]
@@ -272,9 +272,9 @@ describe('The status', () => {
 	});
 
 	it.each([
-		['closed', "You don't hear yourself: that Local Output is closed."],
-		['missing', "You don't hear yourself: that Local Output has no device."],
-		['none', "You don't hear yourself: there is no Local Output."]
+		['closed', "Local Output closed, so you don't hear yourself."],
+		['missing', "Local Output has no device, so you don't hear yourself."],
+		['none', "No Local Output, so you don't hear yourself."]
 	] as const)('says why the user hears nothing of himself: %s', async (unheard, text) => {
 		const { rerender } = renderWindow({ unheard, choices: choices({ selfMonitor: true }) });
 		expect(status()).toHaveTextContent(text);

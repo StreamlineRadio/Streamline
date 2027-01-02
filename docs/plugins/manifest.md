@@ -2,7 +2,7 @@
 
 Every plugin has a `manifest.toml`. It says what the plugin is, what it uses and what the user can set. It is a [TOML](https://toml.io) file in the folder of your plugin, and it goes into the package as it is.
 
-Here is a window plugin with every field but those of the [settings](#settings) and the [ports](#ports), which have parts of their own below:
+Here is a window plugin with every field but those of the [settings](#settings), the [ports](#ports) and the [actions](#actions), which have parts of their own below:
 
 ```toml
 id = "com.alice.jingles"
@@ -43,6 +43,7 @@ access = "control"
 | `[[settings]]`   | no           | [The settings that the user can change](#settings)                    |
 | `[settingsPage]` | no           | [Your own part of the settings dialog](#your-own-part-of-the-dialog)  |
 | `[[ports]]`      | no           | [Where sound goes in and out](#ports)                                 |
+| `[[actions]]`    | no           | [What the user can do with a key](#actions)                           |
 
 [`streamline-plugin validate`](./getting-started.md#checking) checks the file and says what is wrong and, where it can, on which line. Streamline checks a package by the same rules. A field that isn't on this page is refused, and the file is 64 KiB at most. In TOML, what comes after a `[table]` belongs to that table. So put the fields without one above the first table.
 
@@ -261,13 +262,63 @@ A module has 50 ports at most.
 
 Streamline checks the ports, but doesn't connect them yet (#203).
 
+## Actions
+
+An action is something that the user can do in your module with a key on the keyboard. You say which actions there are and what each one does. The user picks the key. Your module never gets to see keys, only its own actions.
+
+Each `[[actions]]` table is one action. It names a command of an interface that your plugin [`implements`](#implements):
+
+```toml
+id = "com.alice.ducker"
+name = "Ducker"
+version = "1.0.0"
+author = "Alice"
+hostApi = "^1.2.0"
+kind = "headless"
+implements = ["com.alice:ducker@1"]
+
+[[actions]]
+id = "next"
+label = { en = "Next preset", nl = "Volgende instelling" }
+interface = "com.alice:ducker@1"
+command = "nextPreset"
+
+[[actions]]
+id = "duck"
+label = { en = "Turn the music down", nl = "Muziek zachter zetten" }
+interface = "com.alice:ducker@1"
+command = "duck"
+releaseCommand = "stopDucking"
+```
+
+Every action has these fields:
+
+- `id`: what Streamline keeps the key of the user with, so keep it the same in every version. Letters and digits, a letter first, 100 characters at most. No two actions have the same id.
+- `label`: what the user sees. A text, or one per language with at least `en`. One line of 100 characters at most.
+- `interface`: one from `implements`. An action is always for your own module.
+- `command`: what your module gets when the key goes down. Write it as in JSON, so `next-preset` in your WIT file is `nextPreset` here.
+- `releaseCommand` (optional): what your module gets when the key goes up again. With it the action goes on for as long as the user holds the key.
+
+A key has nothing to give, so these commands take no arguments, or only ones that can be left out. A module has 50 actions at most. A package with a mistake in its actions is refused when the user installs it.
+
+Your [logic](./rust-sdk.md) gets the command like one that another module sends. The user picks a key for an action in one window of your plugin, and only that window gets the command. The windows of a `singleton` share their keys.
+
+For an action with a `releaseCommand` you can count on this:
+
+- After each `command` comes one `releaseCommand`, and never the other way round. That is also so when your module refused the first one.
+- A key that the user holds doesn't repeat the command.
+- The release also comes when your module has to stop while the key is down, because its window is closed, the user turns it off or an update takes its place. You have a second for it at most, and less when the new version starts before that. The next instance doesn't hear of the key.
+- It doesn't come when your module crashed, when the user removes your plugin or when Streamline quits.
+
+Streamline reads the actions, but the user can't give them a key yet (#328).
+
 ## Host API versions
 
 `hostApi` says which versions of the host API your module works with. You need it. The version of the app that loads your module has to be among them.
 
 - `hostApi = "^1.0.0"` works with every 1.x version.
 - `hostApi = "^1.1.0"` works with every 1.x version from 1.1 on. Your logic needs that for the log, its settings, languages, timers and messages. So do a `[settingsPage]` and a [dialog](./ui.md#dialogs) of your window.
-- `hostApi = "^1.2.0"` works with every 1.x version from 1.2 on. Your logic needs that for [files and connections](./rust-sdk.md#files-and-connections), for [folders](./rust-sdk.md#folders), for [HTTPS](./rust-sdk.md#pages-and-streams-from-a-server), for [background work](./rust-sdk.md#background-work), and when it is made with the Rust SDK. A `title` or a `windowName`, and a [name that your page gives](./ui.md#the-name-of-your-window), need it too.
+- `hostApi = "^1.2.0"` works with every 1.x version from 1.2 on. Your logic needs that for [files and connections](./rust-sdk.md#files-and-connections), for [folders](./rust-sdk.md#folders), for [HTTPS](./rust-sdk.md#pages-and-streams-from-a-server), for [background work](./rust-sdk.md#background-work), and when it is made with the Rust SDK. A `title` or a `windowName`, [actions](#actions), and a [name that your page gives](./ui.md#the-name-of-your-window) need it too.
 - `hostApi = ">=1.0"` or `hostApi = "*"` works with every version from there on.
 
 With `>=1.0` or `*` your module also loads on host API 2, which may break it. When it can't be loaded there, Streamline tells the user that the module was never tested with this version.

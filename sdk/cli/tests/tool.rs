@@ -428,6 +428,18 @@ fn a_mistake_comes_with_its_file_and_line_and_makes_no_package() {
     );
     assert_refused(run(project.path(), &["pack"]), &["no ui/settings.js"]);
 
+    let action = "[[actions]]\nid = \"play\"\nlabel = \"Play\"\ninterface = \"streamline:deck@1\"\n\
+                  command = \"plya\"\n";
+    write(
+        &project,
+        "manifest.toml",
+        &format!("implements = [\"streamline:deck@1\"]\n{MANIFEST}{action}"),
+    );
+    assert_refused(
+        run(project.path(), &["pack"]),
+        &["manifest.toml", "the action play", "no command `plya`"],
+    );
+
     let songs = "[\"com.alice:songs@1\"]";
     write(
         &project,

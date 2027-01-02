@@ -31,6 +31,9 @@
 		onremove: (moduleId: string) => void;
 	} = $props();
 
+	/** How long the store can take to have a plugin whose file is not among the others any more. */
+	const ROW_COMES_WITHIN_MS = 1000;
+
 	const pageId = $props.id();
 	let scroller = $state<HTMLElement>();
 	let content = $state<HTMLElement>();
@@ -52,27 +55,36 @@
 			.join()
 	);
 
+	let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+	let placesKept = 0;
+
 	$effect(() => list.settle(modules));
+	$effect(() => () => clearTimeout(releaseTimer));
 	$effect.pre(() => {
 		void packages;
-		void untrack(keepPlace);
+		void untrack(() => keepPlace());
 	});
 
 	/**
 	 * Reads the files of the folder, and leaves the list where the user has it. WebKitGTK moves a list
 	 * when a row moves in it, or when it is shorter for a moment, as it is after a removal until the
-	 * file of the plugin is read.
+	 * file of the plugin is read. Of more at the same time only the last one gives the height free.
 	 */
-	async function keepPlace() {
+	async function keepPlace(releaseAfterMs = 0) {
+		const turn = ++placesKept;
+		clearTimeout(releaseTimer);
 		const place = scroller?.scrollTop ?? 0;
 		if (content) content.style.minHeight = `${content.offsetHeight}px`;
 		const filesAreRead = list.lookForFiles();
 		await tick();
 		if (scroller) scroller.scrollTop = place;
+		// This can take as long as an install, and the user can scroll by then.
 		await filesAreRead;
-		await tick();
+		if (turn === placesKept) releaseTimer = setTimeout(releaseHeight, releaseAfterMs);
+	}
+
+	function releaseHeight() {
 		if (content) content.style.minHeight = '';
-		if (scroller) scroller.scrollTop = place;
 	}
 
 	const warn = (what: string) => (err: unknown) => console.warn(what, err);
@@ -94,8 +106,9 @@
 	}
 </script>
 
-<!-- The user comes back from the file manager, maybe with a new file in the folder. -->
-<svelte:window onfocus={keepPlace} />
+<!-- The user comes back from the file manager, maybe with a new file in the folder. Or a plugin was just
+installed: then its file can be gone before its row is there. -->
+<svelte:window onfocus={() => keepPlace(ROW_COMES_WITHIN_MS)} />
 
 {#snippet button(label: string, control: string, onclick: () => void, name?: string)}
 	<button

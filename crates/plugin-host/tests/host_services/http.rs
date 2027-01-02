@@ -183,6 +183,128 @@ fn an_answer_can_end_with_the_connection_and_have_other_letters() {
     assert_eq!(answer["text"], "na\u{fffd}ve");
 }
 
+/// Very old Shoutcast servers have `ICY` in the place of the version of HTTP.
+#[test]
+fn an_answer_can_start_with_icy() {
+    let rig = any_module();
+    for scheme in ["http", "https"] {
+        let server = serve(scheme, |_, client| {
+            client.send("ICY 200 OK\r\nicy-name: Jingles\r\nicy-br: 128\r\n\r\nla la");
+        });
+
+        let answer = ask(&rig, &json!({ "url": server.url() })).unwrap();
+
+        assert_eq!(
+            answer,
+            json!({
+                "url": format!("{}/", server.url()),
+                "status": 200,
+                "headers": [["icy-name", "Jingles"], ["icy-br", "128"]],
+                "text": "la la",
+            })
+        );
+        assert_eq!(rig.act("get a page", &server.url()), ok("la la"));
+    }
+
+    let server = Server::http(|_, client| client.send("ICY 401 Unauthorized\r\n\r\n"));
+    let answer = ask(&rig, &json!({ "url": server.url() })).unwrap();
+    assert_eq!(answer["status"], 401);
+}
+
+#[test]
+fn an_icy_answer_can_come_in_small_pieces() {
+    let rig = any_module();
+    for pieces in [
+        &[
+            "I", "C", "Y", " ", "2", "0", "0", " OK\r\n", "\r\nla", " la",
+        ][..],
+        &["I", "CY 200 OK\r\n\r\nla la"],
+        &["ICY 20", "0 OK\r\n\r\nla la"],
+    ] {
+        let server = Server::http(move |_, client| {
+            for piece in pieces {
+                client.send(piece);
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let answer = ask(&rig, &json!({ "url": server.url() })).unwrap();
+
+        assert_eq!(answer["status"], 200, "{pieces:?}");
+        assert_eq!(answer["text"], "la la", "{pieces:?}");
+    }
+}
+
+#[test]
+fn an_icy_stream_that_never_ends_is_read_in_parts() {
+    let rig = Rig::headless("com.alice.listens-to-icy");
+    let (gone, is_gone) = mpsc::channel();
+    let server = Server::http(move |_, client| {
+        client.send("ICY 200 OK\r\nicy-br: 128\r\n\r\n");
+        while client.try_send("tick\n").is_ok() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = gone.send(());
+    });
+    let request = json!({ "url": server.url() }).to_string();
+
+    assert_eq!(rig.act("start an answer", &request), ok("200"));
+    let mut heard = String::new();
+    for _ in 0..100 {
+        heard += &rig.act("read the answer", "2").unwrap();
+    }
+    assert!(heard.len() >= 100, "{heard}");
+    assert!("tick\n".repeat(40).starts_with(&heard), "{heard}");
+    assert!(is_gone.try_recv().is_err());
+
+    rig.act("close everything", "").unwrap();
+    is_gone.recv_timeout(SOON).expect("the connection closes");
+}
+
+/// Only `ICY` with a space and three digits after it counts.
+#[test]
+fn another_broken_status_line_is_still_an_error() {
+    let rig = any_module();
+    for answer in [
+        "ICY OK\r\n\r\n",
+        "ICY 20 OK\r\n\r\n",
+        "ICY 2000 OK\r\n\r\n",
+        "ICY 20x OK\r\n\r\n",
+        "ICY  200 OK\r\n\r\n",
+        "ICY200 OK\r\n\r\n",
+        "icy 200 OK\r\n\r\n",
+        "ICE 200 OK\r\n\r\n",
+        // The server closes before there is enough to tell.
+        "I",
+        "ICY 20",
+    ] {
+        let server = Server::http(move |_, client| client.send(answer));
+
+        let reason = reason(rig.act("get a page", &server.url()), "InvalidData");
+
+        assert!(
+            reason.contains("doesn't answer as HTTP does"),
+            "{answer:?}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn a_redirect_can_go_to_an_icy_server() {
+    let rig = any_module();
+    let old = Server::http(|_, client| client.send("ICY 200 OK\r\n\r\nla la"));
+    let location = format!("{}/stream", old.url());
+    let first = Server::https(Certificate::Good, move |_, client| {
+        client.send(&redirect(302, &location));
+    });
+
+    let answer = ask(&rig, &json!({ "url": first.url() })).unwrap();
+
+    assert_eq!(answer["url"], format!("{}/stream", old.url()));
+    assert_eq!(answer["status"], 200);
+    assert_eq!(answer["text"], "la la");
+}
+
 #[test]
 fn an_answer_that_never_ends_is_read_in_parts() {
     let rig = Rig::windows("com.alice.listens", &INSTANCES);
@@ -484,7 +606,7 @@ fn a_server_that_stops_halfway_is_an_error() {
             assert!(reason.contains(&says), "{reason}");
         }
     }
-    for start in ["", "HTTP/1.1 200 OK\r\nX-Song: "] {
+    for start in ["", "HTTP/1.1 200 OK\r\nX-Song: ", "ICY 200 OK\r\nX-Song: "] {
         let server = Server::http(move |_, client| client.send(start));
         reason(rig.act("get a page", &server.url()), "UnexpectedEof");
     }

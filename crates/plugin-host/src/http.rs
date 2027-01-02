@@ -5,6 +5,7 @@
 //! something while the module asks for the answer or waits for more of it, so what the module doesn't
 //! read stays with the system and the server. It closes with the `body`, and so also with the instance.
 
+mod icy;
 mod request;
 mod tls;
 
@@ -29,6 +30,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use url::Host;
 use wasmtime::component::{Linker, Resource, ResourceType};
 
+use self::icy::IcyAsHttp;
 use self::request::Outgoing;
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) use self::tls::trust;
@@ -275,7 +277,7 @@ struct Open {
 }
 
 /// `None` when it is done, and then there can still be parts to read.
-struct Connection(Option<http1::Connection<TokioIo<Socket>, Full<Bytes>>>);
+struct Connection(Option<http1::Connection<TokioIo<IcyAsHttp>, Full<Bytes>>>);
 
 impl Connection {
     /// Has the connection work for as long as this takes. Whatever goes wrong with it, the one that
@@ -304,7 +306,7 @@ async fn answer(
         .max_headers(MAX_HEADERS)
         .max_header_size(MAX_BYTES)
         .max_buf_size(MAX_BYTES)
-        .handshake(TokioIo::new(socket))
+        .handshake(TokioIo::new(IcyAsHttp::new(socket)))
         .await?;
     let mut connection = Connection(Some(connection));
     let answer = connection.drive(sender.send_request(request)).await?;

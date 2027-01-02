@@ -249,7 +249,7 @@ The `state` of an add is `waiting`, `adding`, `diskMissing` or `failed`. Only on
 
 The event comes after its `revision` is in the state. Read the pages that you show again when it names their list. After a snapshot you can have missed events, so compare the `revision` with the one you had.
 
-A folder that is made, renamed, moved or deleted has no event. It changes `folders`, and `revision` goes up with it.
+A folder that is made, renamed, moved or deleted has no event. It changes `folders`, and `revision` goes up with it. An add of files can make thousands of folders, so it changes `folders` at most once a second. `listsChanged` can name a folder of it before that folder is in `folders`.
 
 A move to the place where a folder or an entry is already, or a rename to the same name, succeeds and changes nothing. So `revision` stays the same, and nothing is sent.
 

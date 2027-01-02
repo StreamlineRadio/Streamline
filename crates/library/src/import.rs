@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use streamline_core::pool::{CancelToken, Lane, QueueFull, QueuePlace};
@@ -46,6 +46,10 @@ const BATCH_SIZE: usize = 200;
 
 /// Writes of one add that wait in the writer queue. The add reads on once one is committed.
 const BATCHES_IN_FLIGHT: usize = 2;
+
+/// How often an add publishes the folder tree at most. It is published whole, so with every batch
+/// what goes to the window grows with the square of the number of folders.
+const TREE_PAUSE: Duration = Duration::from_secs(1);
 
 pub(crate) const FIRST_RETRY: Duration = Duration::from_millis(10);
 pub(crate) const LAST_RETRY: Duration = Duration::from_secs(1);
@@ -969,7 +973,7 @@ enum Written {
     Behind,
     Added {
         lists: Vec<String>,
-        tree: Option<Vec<Folder>>,
+        made_folders: bool,
         files: usize,
         already_there: usize,
     },
@@ -1054,14 +1058,9 @@ fn write(conn: &Connection, batch: &Batch) -> Result<Written, Error> {
     } else if let Some(file) = batch.files.last() {
         pending_imports::save_progress(conn, import.id, &file.path, last_entry_id)?;
     }
-    let tree = if destinations.made {
-        Some(folders::list(conn)?)
-    } else {
-        None
-    };
     Ok(Written::Added {
         lists,
-        tree,
+        made_folders: destinations.made,
         files: batch.files.len(),
         already_there,
     })
@@ -1240,6 +1239,9 @@ struct Batches<'a> {
     gone: bool,
     /// The last batch is written, and the add forgotten.
     finished: bool,
+    /// The last commit that made folders, until the tree with them is published.
+    made_folders: Option<u64>,
+    tree_published: Option<Instant>,
 }
 
 struct InFlight {
@@ -1261,6 +1263,8 @@ impl<'a> Batches<'a> {
             all_written: true,
             gone: false,
             finished: false,
+            made_folders: None,
+            tree_published: None,
         }
     }
 
@@ -1338,6 +1342,22 @@ impl<'a> Batches<'a> {
         while let Some(in_flight) = self.in_flight.pop_front() {
             self.wait_for(in_flight);
         }
+        if let Some(commit) = self.made_folders {
+            let mut changes = self.shared.changes();
+            let tree = self.new_tree();
+            let fields = changes.record(commit, UndoChange::Keep, &[], tree.as_deref());
+            publish(self.shared, &self.shared.imports(), fields);
+        }
+    }
+
+    /// The tree with the folders that were not published yet. Call it with the changes held, so it
+    /// is not older than the one that is published.
+    fn new_tree(&mut self) -> Option<Vec<Folder>> {
+        self.made_folders.take()?;
+        self.tree_published = Some(Instant::now());
+        folders::list(&self.shared.reader())
+            .inspect_err(|err| tracing::warn!(%err, "the folders of an add can't be read"))
+            .ok()
     }
 
     fn wait_for(&mut self, in_flight: InFlight) {
@@ -1357,13 +1377,20 @@ impl<'a> Batches<'a> {
                 commit,
                 Written::Added {
                     lists,
-                    tree,
+                    made_folders,
                     files,
                     already_there,
                 },
             )) => {
                 self.finished |= in_flight.last;
                 let mut changes = self.shared.changes();
+                if made_folders {
+                    self.made_folders = Some(commit);
+                }
+                let is_time = self
+                    .tree_published
+                    .is_none_or(|published| published.elapsed() >= TREE_PAUSE);
+                let tree = if is_time { self.new_tree() } else { None };
                 let fields = changes.record(commit, UndoChange::Keep, &lists, tree.as_deref());
                 let mut imports = self.shared.imports();
                 if let Some(progress) = imports.progress(self.import_id) {
@@ -1426,7 +1453,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use lofty::config::WriteOptions;
     use lofty::tag::{Accessor, Tag, TagExt, TagType};
@@ -1446,6 +1473,7 @@ mod tests {
     use crate::testing::{TestLibrary, block_on, wait};
     use crate::{
         FolderClash, FolderLine, LIBRARY_INSTANCE, OnNameClash, SortDirection, SortField, millis,
+        tree_json,
     };
 
     fn fixture(name: &str) -> PathBuf {
@@ -1957,6 +1985,65 @@ mod tests {
             slice::from_ref(&c)
         );
         assert_eq!(test.paths_of(ALL_MEDIA), [loose, a, c, b]);
+    }
+
+    /// Starts an add with the checkbox of `batches` batches, with a folder for every 20 files.
+    fn add_many_folders(test: &TestLibrary, batches: usize) -> i64 {
+        for number in 0..batches * BATCH_SIZE {
+            test.create(&format!("{:04}/{number:04}.mp3", number / 20), b"audio");
+        }
+        let import = test.library.import(ImportRequest {
+            keep_subfolders: true,
+            ..test.request(ALL_MEDIA, &[""])
+        });
+        import.unwrap()
+    }
+
+    /// The tree in the store is the one in the database.
+    fn assert_every_folder_is_published(test: &TestLibrary) {
+        let tree = tree_json(&folders::list(&test.reader).unwrap());
+        assert!(test.library_state()["folders"] == tree);
+    }
+
+    /// With the tree in every batch, what goes to the window grows with the square of the number of
+    /// folders.
+    #[test]
+    fn an_add_that_makes_many_folders_publishes_the_tree_at_most_once_a_second_and_at_the_end() {
+        let test = TestLibrary::new();
+        let subscription = test.subscribe();
+        let started = Instant::now();
+        add_many_folders(&test, 8);
+
+        let (mut trees, mut has_begun, mut has_ended) = (0, false, false);
+        while !has_ended {
+            for message in block_on(subscription.messages()) {
+                let StoreMessage::Patch { changes, .. } = message else {
+                    continue;
+                };
+                trees += u64::from(changes.contains_key("folders"));
+                if let Some(Value::Array(imports)) = changes.get("imports") {
+                    has_ended = has_begun && imports.is_empty();
+                    has_begun = true;
+                }
+            }
+        }
+
+        let most = 2 + started.elapsed().as_secs();
+        assert!(trees <= most, "{trees} trees, and {most} at most");
+        assert_every_folder_is_published(&test);
+    }
+
+    #[test]
+    fn the_folders_that_an_add_made_before_stop_are_all_published() {
+        let test = TestLibrary::new();
+        let subscription = test.subscribe();
+        let import_id = add_many_folders(&test, 8);
+        test.wait_for_imports(&subscription, |imports| has_done(imports, 3 * BATCH_SIZE));
+
+        test.library.stop_import(import_id).unwrap();
+        test.pool.shutdown();
+
+        assert_every_folder_is_published(&test);
     }
 
     /// An add from a drop in the folder tree: each folder becomes a folder.

@@ -4,8 +4,8 @@
 //! It follows what others show with [`state`], and has the interfaces of the app in [`deck`],
 //! [`library`], [`master`] and [`now_playing_source`]. [`generate!`] is for the commands of its own.
 //! For itself it has [`log`], [`settings`], [`timers`], [`messages`], [`window_name`], [`http`],
-//! [`folders`], its [`instance_id`], and [`text`] in the [`language`] of the user. What takes long runs next to it with
-//! [`background`].
+//! [`folders`], its [`instance_id`], and [`text`] in the [`language`] of the user. What takes long
+//! runs next to it with [`background`].
 //!
 //! `sdk/examples/hello-module` in the repository of Streamline is a whole one, and
 //! `docs/plugins/rust-sdk.md` tells how to start.

@@ -316,6 +316,13 @@ The folders of the user and of a plugin itself are in host API 1.2 as well (#949
 - The own folder is `plugin-data/<id>` in the data folder of the app. An id can only be one name of a folder. The host makes the folder when the module asks for it, in a file call, or when the user opens it from the list of plugins. A link in its place could point to the folder of another plugin, so that is deleted and a real folder comes there. The log says where it pointed.
 - The transaction that removes a plugin also writes down that its folder has to go. After that the installer deletes it, and only then forgets about it. The app can crash in between, and Windows keeps a folder with an open file in it. So the next start tries what is still written down. Installing the same plugin tries it too, and fails when the old folder can't go. Otherwise the new one would find what the user wanted to be gone, or lose its own files at a later start.
 
+The name of a window is in host API 1.2 too (#1053), as `streamline:host/window-name`. The title of a window is the `title` of the manifest and then a name.
+
+- The module sends the name, and the app doesn't ask for it. So a module that hangs holds up no title, and a name that changes, such as that of a device, needs nothing more.
+- `set-first-free` is a function of its own because only the host knows all names. Two windows that start at the same moment would else both take the A. A name of the module that is behind one of the user counts as taken, because it is back once the user empties theirs.
+- The host keeps the names, in the `settings` table under `windowNames.<module id>`. So a window has its whole title before its module runs, and a letter stays with its window. The first parts are there too, under `moduleTitle.<module id>`, for a window whose module is gone.
+- A name goes through the same rules as one that the user types. An instance has 10 at once and one more each second, because each one is written to the database.
+
 Background work is in host API 1.2 too (#952), as `streamline:host/background`. It runs in a second copy of the module, and ADR 0011 says why.
 
 - The copy is one more store, made from the `InstancePre` that the instance was made from, so nothing is compiled again. It has a task of its own on the thread of the modules. `background::start` gives the host two numbers of functions and a value, and the host only passes them on to `run` in the copy. So another SDK can give them a meaning of its own.

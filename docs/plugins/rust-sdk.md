@@ -531,7 +531,7 @@ It shows until the user gives the window a name of their own, and it is back onc
 let letter = window_name::set_first_free(('A'..='Z').map(String::from))?;
 ```
 
-A window that has one of the names already keeps it, so you can do this in `start`. The names that the user gave count too. So does yours in a window that the user named, because it comes back when they empty theirs.
+A window that has one of the names already keeps it, so you can do this in `start`. Windows that open at the same moment pick in any order. The names that the user gave count too. So does yours in a window that the user named, because it comes back when they empty theirs.
 
 - Give the name in the [language](#languages) of the user. It is shown on one line, as text.
 - A name over 100 characters is cut off, and characters that nobody sees are left out.

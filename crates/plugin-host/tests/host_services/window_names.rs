@@ -9,7 +9,7 @@ title = { en = "Player", nl = "Speler" }
 defaultSize = { width = 400, height = 300 }
 "#;
 
-const LETTERS: &str = "A\nB\nC";
+const LETTERS: &str = "A B C";
 
 impl Rig {
     /// The module in these windows once they run, each with the name that the user gave it.

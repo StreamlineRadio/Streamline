@@ -145,7 +145,7 @@ impl Background {
             "warn the user" => messages::show(Kind::Warning, text).map_err(failed)?,
             "name the window" => window_name::set(text).map_err(failed)?,
             "name it after the first free" => {
-                return window_name::set_first_free(text.lines()).map_err(failed);
+                return window_name::set_first_free(text.split(' ')).map_err(failed);
             }
             "read a file" => return fs::read_to_string(text).map_err(failed),
             "write a file" => {

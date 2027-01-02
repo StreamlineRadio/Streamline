@@ -299,6 +299,24 @@ interface http {
 	send: func(request: request) -> result<response, http-error>;
 }
 
+/// Where folders are on this computer. Every path is full, and written as the system does it: with `\`
+/// on Windows. The standard library in a module only knows `/`, so there an SDK has to change that.
+interface folders {
+	/// The folder that the module has for itself, with all its instances. The app makes it when it isn't
+	/// there. It stays when the module is updated. When the user removes the module it goes, unless they
+	/// keep what the module stored.
+	///
+	/// Nothing when the path isn't valid text. When the app can't make the folder the module still gets
+	/// its path, and what it does there fails. The log says why in both cases.
+	%own: func() -> option<string>;
+	/// The home folder of the user. This one and the three after it are nothing when the system has no
+	/// such folder, when it isn't there, and when its path isn't valid text.
+	home: func() -> option<string>;
+	music: func() -> option<string>;
+	documents: func() -> option<string>;
+	downloads: func() -> option<string>;
+}
+
 /// What every module gets, and what it exports to get the state that it subscribes to. The listeners
 /// are not in here, because a module only exports those that it needs.
 world module {
@@ -310,5 +328,6 @@ world module {
 	import timers;
 	import messages;
 	import http;
+	import folders;
 	export subscriber;
 }

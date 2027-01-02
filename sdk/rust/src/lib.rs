@@ -3,8 +3,8 @@
 //! A plugin is a type that implements [`Module`], which [`module!`] makes the logic of the crate.
 //! It follows what others show with [`state`], and has the interfaces of the app in [`deck`],
 //! [`library`], [`master`] and [`now_playing_source`]. [`generate!`] is for the commands of its own.
-//! For itself it has [`log`], [`settings`], [`timers`], [`messages`], [`http`], its [`instance_id`],
-//! and [`text`] in the [`language`] of the user.
+//! For itself it has [`log`], [`settings`], [`timers`], [`messages`], [`http`], [`folders`], its
+//! [`instance_id`], and [`text`] in the [`language`] of the user.
 //!
 //! `sdk/examples/hello-module` in the repository of Streamline is a whole one, and
 //! `docs/plugins/rust-sdk.md` tells how to start.
@@ -29,6 +29,7 @@ pub mod bindings {
                 import streamline:host/timers@1.0.0;
                 import streamline:host/messages@1.0.0;
                 import streamline:host/http@1.0.0;
+                import streamline:host/folders@1.0.0;
                 import streamline:deck/client@1.0.0;
                 import streamline:library/client@1.0.0;
                 export streamline:host/subscriber@1.0.0;
@@ -46,6 +47,7 @@ pub mod bindings {
 }
 
 pub mod deck;
+pub mod folders;
 pub mod http;
 mod interfaces;
 pub mod library;

@@ -1,0 +1,6 @@
+id = "com.example.song-list"
+name = { en = "Song list", nl = "Nummerlijst" }
+version = "1.0.0"
+author = "Example"
+hostApi = "^1.2.0"
+kind = "headless"

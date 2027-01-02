@@ -16,8 +16,8 @@ const TEMPORARY_PREFIX: &str = "unpacking-";
 /// Unpacking takes seconds, so nobody is busy with a temporary folder of this age.
 const LEFTOVER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Between the tries to rename a folder: 1.6 seconds together.
-const RENAME_WAITS: [Duration; 6] = [
+/// Between the tries to rename or delete a folder: 1.6 seconds together.
+const WAITS: [Duration; 6] = [
     Duration::from_millis(20),
     Duration::from_millis(60),
     Duration::from_millis(120),
@@ -130,17 +130,25 @@ pub(crate) fn entries_of(
 /// On Windows nothing can be renamed while anyone has it, or a file in it, open, and a virus scanner
 /// opens every new file for a moment.
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    retry_while_denied(|| fs::rename(from, to))
+    retry_while(is_denied, || fs::rename(from, to))
 }
 
-fn retry_while_denied(mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    for wait in RENAME_WAITS {
-        match rename() {
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => thread::sleep(wait),
+fn is_denied(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Does something that another program, or a file that just closes, can be in the way of.
+pub(crate) fn retry_while(
+    is_in_the_way: impl Fn(&io::Error) -> bool,
+    mut work: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    for wait in WAITS {
+        match work() {
+            Err(err) if is_in_the_way(&err) => thread::sleep(wait),
             done => return done,
         }
     }
-    rename()
+    work()
 }
 
 #[cfg(test)]
@@ -375,7 +383,7 @@ mod tests {
     fn a_rename_that_is_denied_is_tried_again_and_not_forever() {
         let tries_until = |results: &[io::ErrorKind]| {
             let mut tries = 0;
-            let renamed = retry_while_denied(|| {
+            let renamed = retry_while(is_denied, || {
                 tries += 1;
                 results
                     .get(tries - 1)
@@ -389,10 +397,7 @@ mod tests {
         assert_eq!(tries_until(&[denied, denied]), (3, Ok(())));
         let missing = io::ErrorKind::NotFound;
         assert_eq!(tries_until(&[missing]), (1, Err(missing)));
-        assert_eq!(
-            tries_until(&[denied; 100]),
-            (RENAME_WAITS.len() + 1, Err(denied))
-        );
+        assert_eq!(tries_until(&[denied; 100]), (WAITS.len() + 1, Err(denied)));
     }
 
     #[cfg(windows)]

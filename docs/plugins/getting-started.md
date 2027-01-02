@@ -45,7 +45,7 @@ The texts are only in English. For another language, copy `en.json` to a file su
 
 There is no licence in it. Choose one before you share the plugin.
 
-`sdk/examples` has three more plugins to look at. `hello-window` controls the decks from its window, `now-playing` shows the song that can be heard now without any logic of its own, and `hello-module` has no window.
+`sdk/examples` has four more plugins to look at. `hello-window` controls the decks from its window, and `now-playing` shows the song that can be heard now without any logic of its own. `hello-module` and `song-list` have no window: the first one counts songs, and the second one reads and writes files.
 
 ### A plugin that is only a page
 
@@ -118,14 +118,14 @@ Streamline refuses a package that `streamline-plugin validate` refuses, and an i
 
 A user updates a plugin by installing a file of a newer version, and goes back by installing an older one. Streamline asks first, and then the new version takes the place of the old one without a restart:
 
-- the windows stay where they are, and the settings and what your plugin stored stay too. Whatever is only in the page or in the memory of the logic is lost
+- the windows stay where they are, and the settings and what your plugin stored stay too, also in [its own folder](./rust-sdk.md#folders). Whatever is only in the page or in the memory of the logic is lost
 - the old version runs until the new one is loaded. When the new one can't run or crashes at its start, the old one is back at once, and the user reads why
 - an update that takes something away from an interface of your plugin is refused, as [own-interfaces.md](own-interfaces.md) says
 - after going back, an older version can find what a newer one stored. Let your plugin cope with values it doesn't know
 
 To try a new build of your own plugin you don't need a new version: Streamline also asks to replace a plugin with another file of the same version.
 
-The user removes a plugin in the list of plugins, under **Plugins…** in the Settings menu, or with the button in a window of a plugin that doesn't run. The windows of a removed plugin stay as empty places, and are filled again when the plugin is installed again. The user chooses whether the settings and what the plugin stored are kept for that.
+The user removes a plugin in the list of plugins, under **Plugins…** in the Settings menu, or with the button in a window of a plugin that doesn't run. The windows of a removed plugin stay as empty places, and are filled again when the plugin is installed again. The user chooses whether the settings and what the plugin stored are kept for that. Without that the own folder of the plugin is deleted with all that is in it. When that can't be done yet, such as with a file that another program has open, the next start of Streamline does it. What the plugin wrote anywhere else always stays.
 
 ## The list of plugins
 

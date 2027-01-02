@@ -13,9 +13,9 @@ use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
 use streamline_db::Writer;
 use streamline_plugin_api::interfaces::{self, DECK};
 use streamline_plugin_host::{
-    Bundled, CommandError, CompileCache, InstalledPackage, LifecycleParts, MODULE_INTERFACE,
-    MODULE_MESSAGES_INTERFACE, ModuleLifecycle, ModuleUis, Modules, Package, UnpackCache,
-    test_hooks,
+    Bundled, CommandError, CompileCache, Folders, InstalledPackage, LifecycleParts,
+    MODULE_INTERFACE, MODULE_MESSAGES_INTERFACE, ModuleLifecycle, ModuleUis, Modules, Package,
+    UnpackCache, test_hooks,
 };
 use streamline_test_module::{HELLO_MANIFEST, HELLO_MESSAGES, HELLO_WASM, HELLO_WIT};
 use tempfile::TempDir;
@@ -104,6 +104,7 @@ impl Rig {
             tasks: tasks.handle().clone(),
             db_writer: Arc::new(writer),
             language: language.to_owned(),
+            folders: Arc::new(Folders::new(folder.path().join("plugin-data"), |_| None)),
             host_functions: Arc::new(|_| Ok(())),
         };
         let lifecycle =

@@ -1,0 +1,6 @@
+{
+	"failed": "There is no new list: {reason}",
+	"noDocuments": "There is no list, because this computer has no folder for documents.",
+	"noMusic": "There is no list, because this computer has no folder for music.",
+	"written": "{count} songs are now in {file}"
+}

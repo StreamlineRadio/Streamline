@@ -1,11 +1,15 @@
 //! The program as an author uses it: in a folder, with a command.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use streamline_test_module::{SONG_LIST_MANIFEST, SONG_LIST_WASM};
 use tempfile::TempDir;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 const TOOL: &str = env!("CARGO_BIN_EXE_streamline-plugin");
 const CARGO_LOCK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
@@ -462,6 +466,26 @@ fn a_file_that_is_no_package_is_refused() {
     ] {
         assert_refused(run(project.path(), &["validate", file]), &[expected]);
     }
+}
+
+/// Only the app knows the folders and the texts, and the program has to give their calls too.
+#[test]
+fn a_plugin_that_asks_for_folders_is_fine() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut package = ZipWriter::new(File::create(folder.path().join("a.slplugin")).unwrap());
+    for (name, content) in [
+        ("manifest.toml", SONG_LIST_MANIFEST.as_bytes()),
+        ("logic.wasm", SONG_LIST_WASM),
+    ] {
+        package
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        package.write_all(content).unwrap();
+    }
+    package.finish().unwrap();
+
+    let said = run(folder.path(), &["validate", "a.slplugin"]).unwrap();
+    assert!(said.contains("is fine: com.example.song-list"), "{said}");
 }
 
 #[test]

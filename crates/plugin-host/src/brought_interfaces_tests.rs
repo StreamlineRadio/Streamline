@@ -17,8 +17,9 @@ use tokio::time::timeout;
 
 use crate::test_package::{package, stored_file};
 use crate::{
-    Bundled, CommandError, CompileCache, InstalledPackage, LifecycleParts, MODULE_INTERFACE,
-    ModuleLifecycle, ModuleUis, ModuleWindow, Modules, Package, UnpackCache, test_hooks,
+    Bundled, CommandError, CompileCache, Folders, InstalledPackage, LifecycleParts,
+    MODULE_INTERFACE, ModuleLifecycle, ModuleUis, ModuleWindow, Modules, Package, UnpackCache,
+    test_hooks,
 };
 
 const PLAYLIST: &str = "com.alice:playlist@1";
@@ -71,6 +72,7 @@ impl Rig {
             tasks: tasks.handle().clone(),
             db_writer: Arc::new(writer),
             language: "en".to_owned(),
+            folders: Arc::new(Folders::new(folder.path().join("plugin-data"), |_| None)),
             host_functions: Arc::new(|_| Ok(())),
         };
         let lifecycle =

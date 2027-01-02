@@ -893,7 +893,9 @@ export type InstallRefusal = "unreadable" |
 /**  It is an update that takes something away from an interface that other plugins can use. */
 "breaksInterface" | 
 /**  It is an update, and it can't run here. */
-"doesNotRun" | "notSaved";
+"doesNotRun" | 
+/**  The user removed the plugin before, and its folder is still there. */
+"oldFolder" | "notSaved";
 
 export type InstallStep = InstallStep_Serialize | InstallStep_Deserialize;
 
@@ -911,7 +913,9 @@ detail?: string | null;
 /**  For `doesNotRun`. */
 stopReason?: StopReason | null; 
 /**  The one that the user keeps, for `doesNotRun` and `breaksInterface`. */
-installedVersion?: string | null };
+installedVersion?: string | null; 
+/**  For `oldFolder`. */
+oldFolder?: OldFolder | null };
 
 export type InstallStep_Serialize = 
 /**  The file is being read. */
@@ -927,7 +931,9 @@ detail: string | null;
 /**  For `doesNotRun`. */
 stopReason: StopReason | null; 
 /**  The one that the user keeps, for `doesNotRun` and `breaksInterface`. */
-installedVersion: string | null };
+installedVersion: string | null; 
+/**  For `oldFolder`. */
+oldFolder: OldFolder | null };
 
 /**  The fields of a module window to change. A field left out stays as it is. */
 export type InstancePatch = InstancePatch_Serialize | InstancePatch_Deserialize;
@@ -1448,6 +1454,21 @@ export type ModuleStop_Serialize = {
 	/**  It still runs in another of its windows. */
 	runsOn: boolean,
 };
+
+/**
+ *  The folder that a plugin had for itself. The user removed the plugin and what it stored, but this
+ *  can't be deleted, and the new one would find what is in it.
+ */
+export type OldFolder = {
+	path: string,
+	problem: OldFolderProblem,
+	/**  The words of the system for it, in the language that the system gives them in. */
+	reason: string,
+};
+
+export type OldFolderProblem = 
+/**  By a program that has a file in it open, or works in it. */
+"inUse" | "noRights" | "other";
 
 /**  A dialog as the webview gets it, in the `open` list of the dialogs interface. */
 export type OpenDialog = {

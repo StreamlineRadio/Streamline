@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
 	InstallRefusal,
+	OldFolderProblem,
 	OpenInstall_Serialize as OpenInstall,
 	StopReason,
 	VersionChange
@@ -47,7 +48,8 @@ const refusedFor = (reason: InstallRefusal): OpenInstall['step'] => ({
 	reason,
 	detail: null,
 	stopReason: null,
-	installedVersion: null
+	installedVersion: null,
+	oldFolder: null
 });
 
 /** The X in the corner has the name of the last button, which it does the same as. */
@@ -288,7 +290,10 @@ describe('InstallPlugin', () => {
 		['otherStreamline', 'made for another version of Streamline'],
 		['mistake', 'There is a mistake in this plugin'],
 		['reservedId', "says that it is a part of Streamline, and it isn't"],
-		['notSaved', "Streamline couldn't save the plugin"]
+		[
+			'notSaved',
+			"Streamline couldn't save the plugin, so it isn't installed. The disk may be full."
+		]
 	])('says why it installs nothing: %s', (reason, message) => {
 		renderWindow({ ...asking, step: refusedFor(reason) });
 
@@ -296,6 +301,58 @@ describe('InstallPlugin', () => {
 		expect(button('Install')).toHaveClass('invisible');
 		expect(button('Close')).toBeInTheDocument();
 	});
+
+	it.each<['en' | 'nl', OldFolderProblem, string, string]>([
+		[
+			'en',
+			'inUse',
+			"The plugin isn't installed, because its old folder is still there:",
+			'A program is using this folder, or has a file in it open. Close that program, or delete the folder yourself. Then install the plugin again.'
+		],
+		[
+			'en',
+			'noRights',
+			"The plugin isn't installed, because its old folder is still there:",
+			"Streamline isn't allowed to delete this folder, or something in it. Delete the folder yourself. Then install the plugin again."
+		],
+		[
+			'en',
+			'other',
+			"The plugin isn't installed, because its old folder is still there:",
+			"Streamline couldn't delete this folder: \u2068Input/output error (os error 5)\u2069. Delete the folder yourself. Then install the plugin again."
+		],
+		[
+			'nl',
+			'inUse',
+			'De plugin is niet geïnstalleerd, want de oude map ervan staat er nog:',
+			'Een programma gebruikt deze map, of heeft een bestand open dat erin staat. Sluit dat programma, of verwijder de map zelf. Installeer de plugin daarna opnieuw.'
+		],
+		[
+			'nl',
+			'noRights',
+			'De plugin is niet geïnstalleerd, want de oude map ervan staat er nog:',
+			'Streamline mag deze map niet verwijderen, of iets wat erin staat. Verwijder de map zelf. Installeer de plugin daarna opnieuw.'
+		],
+		[
+			'nl',
+			'other',
+			'De plugin is niet geïnstalleerd, want de oude map ervan staat er nog:',
+			'Streamline kon deze map niet verwijderen: \u2068Input/output error (os error 5)\u2069. Verwijder de map zelf. Installeer de plugin daarna opnieuw.'
+		]
+	])(
+		'says which folder is in the way, why, and what to do: %s, %s',
+		(locale, problem, message, whatToDo) => {
+			overwriteGetLocale(() => locale);
+			const path = '/home/alice/.local/share/streamline/plugin-data/com.alice.jingles';
+			const oldFolder = { path, problem, reason: 'Input/output error (os error 5)' };
+			renderWindow({ ...asking, step: { ...refusedFor('oldFolder'), oldFolder } } as OpenInstall);
+
+			expect(status()).toHaveTextContent(`${message} ${path} ${whatToDo}`);
+			expect(screen.getByText(path)).toHaveClass('wrap-anywhere');
+			expect(status()).not.toHaveTextContent(/disk|schijf|Details/);
+			expect(button(locale === 'en' ? 'Close' : 'Sluiten')).toBeInTheDocument();
+		}
+	);
 
 	it('gives the maker the exact words, for whom they are', () => {
 		const step = { ...refusedFor('mistake'), detail: 'the manifest has no version' };

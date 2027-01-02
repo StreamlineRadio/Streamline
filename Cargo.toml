@@ -16,6 +16,7 @@ members = [
 	"sdk/cli",
 	"sdk/cli/template",
 	"sdk/examples/hello-module",
+	"sdk/examples/song-list",
 	"sdk/rust",
 ]
 exclude = ["spikes"]

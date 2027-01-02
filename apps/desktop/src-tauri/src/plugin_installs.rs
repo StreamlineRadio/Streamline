@@ -4,6 +4,7 @@
 //! file, and it can only say yes to the package that the user sees.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -90,7 +91,29 @@ pub enum InstallStep {
         stop_reason: Option<StopReason>,
         /// The one that the user keeps, for `doesNotRun` and `breaksInterface`.
         installed_version: Option<String>,
+        /// For `oldFolder`.
+        old_folder: Option<OldFolder>,
     },
+}
+
+/// The folder that a plugin had for itself. The user removed the plugin and what it stored, but this
+/// can't be deleted, and the new one would find what is in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OldFolder {
+    pub path: String,
+    pub problem: OldFolderProblem,
+    /// The words of the system for it, in the language that the system gives them in.
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum OldFolderProblem {
+    /// By a program that has a file in it open, or works in it.
+    InUse,
+    NoRights,
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
@@ -114,6 +137,8 @@ pub enum InstallRefusal {
     BreaksInterface,
     /// It is an update, and it can't run here.
     DoesNotRun,
+    /// The user removed the plugin before, and its folder is still there.
+    OldFolder,
     NotSaved,
 }
 
@@ -453,6 +478,7 @@ fn refused(err: &InstallError) -> InstallStep {
         InstallError::AlreadyInstalled => InstallRefusal::AlreadyInstalled,
         InstallError::Interface { .. } => InstallRefusal::BreaksInterface,
         InstallError::DoesNotRun { .. } => InstallRefusal::DoesNotRun,
+        InstallError::OldFolder { .. } => InstallRefusal::OldFolder,
         InstallError::Save(_) | InstallError::Database(_) => InstallRefusal::NotSaved,
     };
     let has_detail = matches!(
@@ -467,11 +493,34 @@ fn refused(err: &InstallError) -> InstallStep {
         InstallError::DoesNotRun { installed, reason } => (Some(*reason), Some(installed.clone())),
         _ => (None, None),
     };
+    let old_folder = match err {
+        InstallError::OldFolder { folder, source } => Some(OldFolder {
+            path: folder.display().to_string(),
+            problem: problem_of(source),
+            reason: source.to_string(),
+        }),
+        _ => None,
+    };
     InstallStep::Refused {
         reason,
         detail: has_detail.then(|| one_line(err)),
         stop_reason,
         installed_version,
+        old_folder,
+    }
+}
+
+/// Why a folder can't be deleted.
+fn problem_of(err: &io::Error) -> OldFolderProblem {
+    match err.kind() {
+        // Files that go once they are closed, or that come while the others are deleted.
+        io::ErrorKind::ResourceBusy | io::ErrorKind::DirectoryNotEmpty => OldFolderProblem::InUse,
+        io::ErrorKind::PermissionDenied => OldFolderProblem::NoRights,
+        // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+        _ if cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33)) => {
+            OldFolderProblem::InUse
+        }
+        _ => OldFolderProblem::Other,
     }
 }
 
@@ -891,7 +940,7 @@ pub(crate) mod tests {
         let again = shows(installed);
         assert_eq!(
             again["step"],
-            json!({"kind": "refused", "reason": "alreadyInstalled", "detail": null, "stopReason": null, "installedVersion": null})
+            json!({"kind": "refused", "reason": "alreadyInstalled", "detail": null, "stopReason": null, "installedVersion": null, "oldFolder": null})
         );
         assert_eq!(again["plugin"]["moduleId"], JINGLES);
 
@@ -908,6 +957,88 @@ pub(crate) mod tests {
         assert_eq!(shown["step"]["reason"], "notAPlugin");
         assert_eq!(shown["plugin"], Value::Null);
         assert!(shown["step"]["detail"].is_string());
+    }
+
+    #[test]
+    fn the_folder_of_a_removed_plugin_that_is_in_the_way_is_named_with_the_reason() {
+        let rig = Rig::new();
+        rig.install("1.2.0");
+        let folder = rig.folder.path().join("plugin-data").join(JINGLES);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a.txt"), "a").unwrap();
+        let (problem, can_be_deleted) = keep_from_deletion(&folder);
+        rig.installs.remove(JINGLES, false).unwrap();
+
+        rig.package("again.slplugin", JINGLES, "1.2.0");
+        rig.installs
+            .open(rig.folder.path().join("again.slplugin"), PluginSource::File);
+        let asking = rig.until("again.slplugin", "asking");
+        rig.installs.confirm(id_of(&asking));
+
+        let refused = rig.until("again.slplugin", "refused");
+        rig.installs.close(id_of(&refused));
+        let step = &refused["step"];
+        assert_eq!(step["reason"], "oldFolder");
+        assert_eq!(step["detail"], Value::Null);
+        assert_eq!(step["oldFolder"]["path"], folder.to_str().unwrap());
+        assert_eq!(step["oldFolder"]["problem"], problem);
+        assert_eq!(rig.installed(), []);
+
+        can_be_deleted();
+        rig.install("1.2.0");
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_deleted_has_its_own_message_and_a_full_disk_too() {
+        use io::ErrorKind;
+
+        const FOLDER: &str = r"C:\Users\Alice\plugin-data\com.alice.jingles";
+        let step = |err| json!(refused(&err));
+        for (kind, expected) in [
+            (ErrorKind::ResourceBusy, "inUse"),
+            (ErrorKind::DirectoryNotEmpty, "inUse"),
+            (ErrorKind::PermissionDenied, "noRights"),
+            (ErrorKind::ReadOnlyFilesystem, "other"),
+            (ErrorKind::Other, "other"),
+        ] {
+            let in_the_way = step(InstallError::OldFolder {
+                folder: FOLDER.into(),
+                source: kind.into(),
+            });
+            assert_eq!(in_the_way["reason"], "oldFolder");
+            assert_eq!(
+                in_the_way["oldFolder"],
+                json!({"path": FOLDER, "problem": expected, "reason": kind.to_string()})
+            );
+        }
+
+        let full = step(InstallError::Save(ErrorKind::StorageFull.into()));
+        assert_eq!(full["reason"], "notSaved");
+        assert_eq!(full["oldFolder"], Value::Null);
+        assert!(full["detail"].is_string());
+    }
+
+    /// Gives the reason that the window has for it, and what ends it.
+    #[cfg(unix)]
+    fn keep_from_deletion(folder: &Path) -> (&'static str, impl FnOnce()) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = folder.to_owned();
+        let set_rights = move |mode| {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_rights(0o500);
+        ("noRights", move || set_rights(0o700))
+    }
+
+    #[cfg(windows)]
+    fn keep_from_deletion(folder: &Path) -> (&'static str, impl FnOnce()) {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let file = folder.join("a.txt");
+        let nobody_else = File::options().read(true).share_mode(0).open(file).unwrap();
+        ("inUse", move || drop(nobody_else))
     }
 
     #[test]
@@ -954,7 +1085,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             refused["step"],
-            json!({"kind": "refused", "reason": "doesNotRun", "detail": null, "stopReason": "failed", "installedVersion": "1.2.0"})
+            json!({"kind": "refused", "reason": "doesNotRun", "detail": null, "stopReason": "failed", "installedVersion": "1.2.0", "oldFolder": null})
         );
         assert_eq!(rig.installed()[0].version, "1.2.0");
     }

@@ -242,7 +242,7 @@ Streamline checks the ports, but doesn't connect them yet (#203).
 
 - `hostApi = "^1.0.0"` works with every 1.x version.
 - `hostApi = "^1.1.0"` works with every 1.x version from 1.1 on. Your logic needs that for the log, its settings, languages, timers and messages. So do a `[settingsPage]` and a [dialog](./ui.md#dialogs) of your window.
-- `hostApi = "^1.2.0"` works with every 1.x version from 1.2 on. Your logic needs that for [files and connections](./rust-sdk.md#files-and-connections), for [HTTPS](./rust-sdk.md#pages-and-streams-from-a-server), and when it is made with the Rust SDK.
+- `hostApi = "^1.2.0"` works with every 1.x version from 1.2 on. Your logic needs that for [files and connections](./rust-sdk.md#files-and-connections), for [folders](./rust-sdk.md#folders), for [HTTPS](./rust-sdk.md#pages-and-streams-from-a-server), and when it is made with the Rust SDK.
 - `hostApi = ">=1.0"` or `hostApi = "*"` works with every version from there on.
 
 With `>=1.0` or `*` your module also loads on host API 2, which may break it. When it can't be loaded there, Streamline tells the user that the module was never tested with this version.

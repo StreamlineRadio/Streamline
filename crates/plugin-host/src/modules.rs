@@ -24,10 +24,10 @@ use crate::logic::{InstanceKey, InstanceState, LoadError, Logic};
 use crate::module_messages::{self, MODULE_MESSAGES_INTERFACE, OpenMessages};
 use crate::module_settings::SettingValues;
 use crate::module_state;
-use crate::module_texts;
 use crate::names::Name;
 use crate::payload::{PayloadError, TypeReader};
 use crate::runtime::{CallError, Ended, Instance, ModuleRuntime, Prepared};
+use crate::{folders, module_texts};
 
 pub struct Modules {
     store: Arc<Store>,
@@ -187,7 +187,7 @@ impl Modules {
     /// `descriptions` are the interfaces that its package brings.
     ///
     /// `host_functions` puts in the linker what else the module gets from the host. The app is in
-    /// English for the module, which has no texts: both come from the
+    /// English for the module, which has no texts and finds no folders: those come from the
     /// [`ModuleLifecycle`](crate::ModuleLifecycle).
     pub async fn load(
         self: &Arc<Self>,
@@ -200,6 +200,7 @@ impl Modules {
         let attempt = Attempt::default();
         self.try_to_load(runtime, manifest, descriptions, wasm, attempt, |linker| {
             module_texts::link(linker, Arc::default())?;
+            folders::link(linker, Arc::default())?;
             host_functions(linker)
         })
         .await

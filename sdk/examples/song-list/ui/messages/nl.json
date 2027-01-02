@@ -1,0 +1,6 @@
+{
+	"failed": "Er is geen nieuwe lijst: {reason}",
+	"noDocuments": "Er is geen lijst, want deze computer heeft geen map voor documenten.",
+	"noMusic": "Er is geen lijst, want deze computer heeft geen map voor muziek.",
+	"written": "{count} nummers staan nu in {file}"
+}

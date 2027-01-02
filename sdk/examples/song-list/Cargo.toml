@@ -1,0 +1,15 @@
+[package]
+name = "song-list"
+description = "The logic of a small plugin that reads and writes files."
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+streamline-sdk = { path = "../../rust" }
+
+# This crate is in the workspace of Streamline, but doesn't take its lints. Yours needs no `[lints]`.
+[lints]

@@ -8,6 +8,7 @@ mod adaptive_resampler;
 pub mod agc;
 pub mod backend;
 pub mod block_ring;
+pub mod buses;
 pub mod clock;
 mod collector;
 pub mod crossfader;

@@ -1,7 +1,7 @@
-//! The Local Outputs. Every Local Output window plays the engine's out on a device of its own choice,
-//! at a volume of its own.
+//! The Local Outputs. Every Local Output window plays the monitor on a device of its own choice, at a
+//! volume of its own.
 //!
-//! A device is open once. The windows on it share its stream, which plays the engine's out at the sum
+//! A device is open once. The windows on it share its stream, which plays the monitor at the sum
 //! of their volumes, and it closes when none of them is left. Opening or closing one device leaves the
 //! others and the encoders alone.
 //!

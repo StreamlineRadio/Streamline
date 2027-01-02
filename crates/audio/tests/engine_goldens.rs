@@ -18,16 +18,17 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use streamline_audio::agc::AgcHandle;
+use streamline_audio::buses::Buses;
 use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
 use streamline_audio::delay::DelayHandle;
 use streamline_audio::ducker::{DuckerHandle, SIDECHAIN};
 use streamline_audio::eq::{Band, EqHandle};
-use streamline_audio::graph::{Graph, GraphBuilder, Node};
+use streamline_audio::graph::{Graph, GraphBuilder, Node, NodeId};
 use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::offline::{Rendered, Script, render, render_on_timeline};
 use streamline_audio::pipe::{OutputFormat, OutputPipe, PipeWriter, Pipes};
 use streamline_audio::scheduler::timeline;
-use streamline_audio::tap::{TapHandle, tap_ring};
+use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
 use streamline_audio::utility::{Bus, GainHandle, add_meter};
 use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
@@ -318,12 +319,8 @@ fn render_limiter_transients() -> Rendered {
     render(&mut graph, Duration::from_millis(100), Script::new()).unwrap()
 }
 
-/// Three sources mixed into the master bus, loud enough together to reach the limiter. The level
-/// comes down below the ceiling and goes back, then the master is muted. `tap` hangs off the out.
-fn render_master_bus_mix(tap: Option<&TapHandle>) -> Rendered {
-    let master = MasterHandle::default();
-    let mut builder = GraphBuilder::new();
-    let bus = add_master_bus(&mut builder, &master);
+/// Three sources in a mix, loud enough together to reach the limiter.
+fn add_mix(builder: &mut GraphBuilder) -> NodeId {
     let mix = builder.add(Gain(1.0));
     let low = builder.add(Tone::new(330.0, [0.7, 0.7]));
     let low_trimmed = builder.add(Gain(0.8));
@@ -337,6 +334,16 @@ fn render_master_bus_mix(tap: Option<&TapHandle>) -> Rendered {
     builder.connect(low_trimmed, mix);
     builder.connect(high, mix);
     builder.connect(spikes, mix);
+    mix
+}
+
+/// The mix through the master bus. The level comes down below the ceiling and goes back, then the
+/// master is muted. `tap` hangs off the out.
+fn render_master_bus_mix(tap: Option<&TapHandle>) -> Rendered {
+    let master = MasterHandle::default();
+    let mut builder = GraphBuilder::new();
+    let bus = add_master_bus(&mut builder, &master);
+    let mix = add_mix(&mut builder);
     builder.connect(mix, bus.input);
     if let Some(tap) = tap {
         builder.tap(bus.output, tap);
@@ -350,6 +357,28 @@ fn render_master_bus_mix(tap: Option<&TapHandle>) -> Rendered {
             .at(Duration::from_millis(60), || master.set_level(0.4))
             .at(Duration::from_millis(90), || master.set_level(1.0))
             .at(Duration::from_millis(105), || master.set_muted(true)),
+    )
+    .unwrap()
+}
+
+/// The same mix and changes on the master and on the monitor, which `outputs` hangs off.
+fn render_mix_on_the_master_and_the_monitor(outputs: &TapHandle) -> Rendered {
+    let buses = Buses::new(MasterHandle::default());
+    let mut builder = GraphBuilder::new();
+    let nodes = buses.add_to(&mut builder);
+    let mix = add_mix(&mut builder);
+    builder.connect(mix, nodes.master.input);
+    builder.connect(mix, nodes.monitor.input);
+    builder.tap(nodes.monitor.output, outputs);
+    let mut graph = builder.compile(nodes.master.output).unwrap();
+
+    render(
+        &mut graph,
+        Duration::from_millis(120),
+        Script::new()
+            .at(Duration::from_millis(60), || buses.set_level(0.4))
+            .at(Duration::from_millis(90), || buses.set_level(1.0))
+            .at(Duration::from_millis(105), || buses.set_muted(true)),
     )
     .unwrap()
 }
@@ -770,12 +799,32 @@ fn a_tap_on_the_out_changes_no_sample_of_the_master_bus_mix_and_holds_a_copy_of_
     let tapped = render_master_bus_mix(Some(&tap));
 
     assert_matches_golden("master_bus_mix", &tapped);
+    assert_same_bits(&tapped, &untapped);
+    assert_tap_has(&mut reader, &tapped);
+}
+
+#[test]
+fn the_mix_on_the_master_and_the_monitor_is_on_both_what_it_was_on_the_master_alone() {
+    let on_the_master_alone = render_master_bus_mix(None);
+    let (outputs, mut heard) = tap_ring(64);
+
+    let streamed = render_mix_on_the_master_and_the_monitor(&outputs);
+
+    assert_matches_golden("master_bus_mix", &streamed);
+    assert_same_bits(&streamed, &on_the_master_alone);
+    assert_tap_has(&mut heard, &on_the_master_alone);
+}
+
+fn assert_same_bits(rendered: &Rendered, expected: &Rendered) {
     for channel in 0..CHANNELS {
         assert_eq!(
-            bits(tapped.channel(channel)),
-            bits(untapped.channel(channel))
+            bits(rendered.channel(channel)),
+            bits(expected.channel(channel))
         );
     }
+}
+
+fn assert_tap_has(reader: &mut TapReader, rendered: &Rendered) {
     let mut copy = [Vec::new(), Vec::new()];
     while let Some(block) = reader.pop() {
         for (samples, block_samples) in copy.iter_mut().zip(block) {
@@ -786,8 +835,8 @@ fn a_tap_on_the_out_changes_no_sample_of_the_master_bus_mix_and_holds_a_copy_of_
     for (channel, samples) in copy.iter().enumerate() {
         // The render cuts its last block where the duration ends; the tap holds it whole.
         assert_eq!(
-            bits(&samples[..tapped.frames()]),
-            bits(tapped.channel(channel))
+            bits(&samples[..rendered.frames()]),
+            bits(rendered.channel(channel))
         );
     }
 }

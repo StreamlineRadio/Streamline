@@ -1,5 +1,5 @@
-//! What a Local Output window shows (OUT-01): the device that it plays the engine's out on, whether
-//! that is there, and its volume. Each window has an instance of `streamline:local-output@1`, under its
+//! What a Local Output window shows (OUT-01): the device that it plays the monitor on, whether that
+//! is there, and its volume. Each window has an instance of `streamline:local-output@1`, under its
 //! own id. `outputs` has the devices themselves.
 
 use std::mem;

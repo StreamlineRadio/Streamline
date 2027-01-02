@@ -15,6 +15,7 @@ use streamline_media::{Deck, DeckEvent, DeckFeed, SeekMode};
 use crate::agc::AgcHandle;
 use crate::backend::Backend;
 use crate::block_ring::block_ring;
+use crate::buses::{Buses, MAX_NAMED_BUSES};
 use crate::clock::{ClockChoice, ClockSource, ClockState, EngineClock, TimerClock};
 use crate::collector::uncollected;
 use crate::crossfader::{CrossfaderHandle, Curve, INPUT_A, INPUT_B};
@@ -123,6 +124,46 @@ fn rendering_the_master_bus_does_not_allocate() {
         }),
         0
     );
+}
+
+#[test]
+fn buses_that_come_and_go_do_not_allocate_on_the_render_thread() {
+    let mut buses = Buses::new(MasterHandle::default());
+    let graph_of = |buses: &Buses| {
+        let mut builder = GraphBuilder::new();
+        let nodes = buses.add_to(&mut builder);
+        let hot = builder.add(Constant(4.0));
+        for name in ["host:master", "host:monitor", "bus:1", "bus:8"] {
+            if let Some(input) = nodes.input(&name.parse().unwrap()) {
+                builder.connect(hot, input);
+            }
+        }
+        builder.compile(nodes.master.output).unwrap()
+    };
+    let mut current = Box::new(graph_of(&buses));
+    let (mut sender, mut receiver) = swap_channel(uncollected());
+
+    for has_named_buses in [true, false] {
+        for number in 1..=MAX_NAMED_BUSES {
+            let name = number.to_string().parse().unwrap();
+            if has_named_buses {
+                buses.add(name).unwrap();
+            } else {
+                buses.remove(&name);
+            }
+        }
+        sender.send(graph_of(&buses));
+        assert_eq!(
+            allocations_in(|| {
+                current.render();
+                buses.set_level(0.5);
+                receiver.swap_in(&mut current);
+                buses.set_muted(true);
+                current.render();
+            }),
+            0
+        );
+    }
 }
 
 #[test]

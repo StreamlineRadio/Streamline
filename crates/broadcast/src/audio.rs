@@ -1,7 +1,8 @@
-//! The app's audio engine: the players into the master bus on the render thread, played on the devices
-//! of the Local Outputs (see `outputs`). One of those is the engine's clock, unless the user picked
-//! another one (see `clock`). Players come and go while it runs. Encoders read taps on the master bus's
-//! out. While there is no clock, the engine runs on the timer and the encoders go on.
+//! The app's audio engine: the players into the master and the monitor on the render thread. The
+//! devices of the Local Outputs play the monitor (see `outputs`). One of those is the engine's clock,
+//! unless the user picked another one (see `clock`). Players come and go while it runs. Encoders read
+//! taps on the master's out. While there is no clock, the engine runs on the timer and the encoders go
+//! on.
 
 use std::io;
 use std::ops::Deref;
@@ -11,13 +12,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
+use streamline_audio::buses::Buses;
 use streamline_audio::clock::ClockState;
 use streamline_audio::device_watch::DeviceWatch;
 use streamline_audio::engine::{Engine, StatsHandle};
 use streamline_audio::fan_out::FanOut;
 use streamline_audio::graph::{Graph, GraphBuilder};
 use streamline_audio::levels::{LevelEntry, LevelWriter};
-use streamline_audio::master::{MasterHandle, add_master_bus};
+use streamline_audio::master::MasterHandle;
 use streamline_audio::meters::{
     deck_level_publisher, master_level_publisher, meter_instance, meter_publisher,
 };
@@ -80,7 +82,7 @@ impl Drop for RunningEngine {
 struct Parts {
     engine: Engine,
     _fan_out: FanOut,
-    master: MasterHandle,
+    buses: Buses,
     players: Vec<EnginePlayer>,
     publishers: PlayerPublishers,
     taps: Vec<(u64, TapHandle)>,
@@ -225,14 +227,14 @@ impl AudioEngine {
         store: &Arc<Store>,
         toasts: Arc<Toasts>,
     ) -> Result<Self, StartFailure> {
-        let master = MasterHandle::default();
+        let buses = Buses::new(MasterHandle::default());
         let publishers = PlayerPublishers::default();
         let (fan_out, levels) = start_fan_out(store, &publishers)?;
         let timer = ClockState::new();
         let engine_clock = backend.clock(Arc::clone(&timer));
         let clock_choice = engine_clock.choice();
         let engine =
-            Engine::start_without_output_ring(graph(&master, &[], &[]), engine_clock, levels)?;
+            Engine::start_without_output_ring(graph(&buses, &[], &[]), engine_clock, levels)?;
         let clock_picker = ClockPicker::new(Arc::clone(store), clock_choice, timer);
         let sinks = engine.output_sinks();
         let outputs = Outputs::new(backend, devices, host, sinks, clock_picker, store, toasts);
@@ -245,7 +247,7 @@ impl AudioEngine {
             parts: Mutex::new(Some(Parts {
                 engine,
                 _fan_out: fan_out,
-                master,
+                buses,
                 players: Vec::new(),
                 publishers,
                 taps: Vec::new(),
@@ -391,7 +393,7 @@ impl AudioEngine {
 impl Parts {
     fn send_graph(&mut self) {
         self.engine
-            .send_graph(graph(&self.master, &self.players, &self.taps));
+            .send_graph(graph(&self.buses, &self.players, &self.taps));
     }
 }
 
@@ -416,18 +418,20 @@ fn start_fan_out(
     })
 }
 
-fn graph(master: &MasterHandle, players: &[EnginePlayer], taps: &[(u64, TapHandle)]) -> Graph {
+/// Every player is streamed and heard: it goes to the master and to the monitor.
+fn graph(buses: &Buses, players: &[EnginePlayer], taps: &[(u64, TapHandle)]) -> Graph {
     let mut builder = GraphBuilder::new();
-    let bus = add_master_bus(&mut builder, master);
+    let nodes = buses.add_to(&mut builder);
     for EnginePlayer { node, player, .. } in players {
         let source = builder.add_metered(*node, player.node());
-        builder.connect(source, bus.input);
+        builder.connect(source, nodes.master.input);
+        builder.connect(source, nodes.monitor.input);
     }
     for (_, tap) in taps {
-        builder.tap(bus.output, tap);
+        builder.tap(nodes.master.output, tap);
     }
     builder
-        .compile(bus.output)
+        .compile(nodes.master.output)
         .expect("the graph has no cycle, and every tap and every player's node is its own")
 }
 
@@ -764,7 +768,7 @@ mod tests {
 
     /// An engine like the null backend's, on a clock that stalls while `stall` is asked for.
     fn stallable_engine(host: &Host, stall: &Arc<Stall>) -> RunningEngine {
-        let master = MasterHandle::default();
+        let buses = Buses::new(MasterHandle::default());
         let publishers = PlayerPublishers::default();
         let (fan_out, levels) = start_fan_out(&host.store, &publishers).unwrap();
         let clock = StallableClock {
@@ -772,7 +776,7 @@ mod tests {
             stall: Arc::clone(stall),
         };
         let engine =
-            Engine::start_without_output_ring(graph(&master, &[], &[]), clock, levels).unwrap();
+            Engine::start_without_output_ring(graph(&buses, &[], &[]), clock, levels).unwrap();
         let timer = ClockState::new();
         let choice = Backend::Null.clock(Arc::clone(&timer)).choice();
         let outputs = Outputs::new(
@@ -792,7 +796,7 @@ mod tests {
             parts: Mutex::new(Some(Parts {
                 engine,
                 _fan_out: fan_out,
-                master,
+                buses,
                 players: Vec::new(),
                 publishers,
                 taps: Vec::new(),
@@ -891,7 +895,8 @@ mod tests {
     ) -> (Deck, EnginePlayer) {
         let (deck, output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
         let player = audio_engine.new_player(instance, Arc::new(PlayerHandle::new(output)));
-        let mut loading = graph(&MasterHandle::default(), slice::from_ref(&player), &[]);
+        let buses = Buses::new(MasterHandle::default());
+        let mut loading = graph(&buses, slice::from_ref(&player), &[]);
         deck.load(song);
         let mut event = None;
         wait_until("the song", || {
@@ -974,6 +979,30 @@ mod tests {
         assert_eq!(first_sound(&right), start);
         assert_eq!(left[start], 1.0 / 32_768.0);
         assert!(right[start..].iter().all(|sample| *sample == 0.25));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_player_is_as_loud_on_a_local_output_as_on_the_stream() {
+        let host = host();
+        let devices = TestDevices::new(&["speakers"]);
+        let audio_engine = devices.engine(&host.store, &host.toasts);
+        audio_engine.outputs.follow(one_window(), true);
+        let directory = tempfile::tempdir().unwrap();
+        let song = level_on_the_right(directory.path());
+        let (_deck, player) = playing_player(&audio_engine, "deck", &song);
+        let mut recording = Recording::on(&audio_engine);
+
+        audio_engine.set_players(vec![player]);
+
+        recording.wait_for_blocks(3);
+        assert_eq!(
+            recording.blocks[2],
+            [[0.0; BLOCK_FRAMES], [0.25; BLOCK_FRAMES]]
+        );
+        wait_until("the song on the device", || {
+            devices.loudest("speakers") == 0.25
+        });
     }
 
     fn register_positions(host: &Host) {

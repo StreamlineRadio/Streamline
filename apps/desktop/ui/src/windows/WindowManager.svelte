@@ -42,6 +42,7 @@
 		settingsPageHeight,
 		settingsPage,
 		titleOf = windowTitle,
+		pluginNameOf,
 		closingNote,
 		isShown = () => true,
 		modules = [],
@@ -60,6 +61,8 @@
 		settingsPageHeight?: (moduleWindow: ModuleInstance) => number | undefined;
 		settingsPage?: Snippet<[ModuleInstance, PageSettings]>;
 		titleOf?: (moduleWindow: ModuleInstance) => string;
+		/** The name of the plugin of a window. That of a built-in module has none. */
+		pluginNameOf?: (moduleWindow: ModuleInstance) => string | undefined;
 		/** What the question before closing a window adds. The second value: no other window has its module. */
 		closingNote?: (moduleWindow: ModuleInstance, isLast: boolean) => ClosingNote | undefined;
 		/** Whether a window is on screen. One that comes back has its place and size again. */
@@ -366,6 +369,7 @@
 						{title}
 						name={moduleWindow.title}
 						moduleName={titleOf({ ...moduleWindow, title: '' })}
+						pluginName={pluginNameOf?.(moduleWindow)}
 						onrename={(name) => model.rename(moduleWindow.id, name)}
 					/>
 					{#if hiddenProblems > 0}

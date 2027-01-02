@@ -15,7 +15,8 @@ const { commands, FakeChannel } = vi.hoisted(() => ({
 		moduleRpc: vi.fn(),
 		moduleSubscribe: vi.fn(),
 		moduleAck: vi.fn(),
-		moduleUnsubscribe: vi.fn()
+		moduleUnsubscribe: vi.fn(),
+		moduleNameWindow: vi.fn()
 	},
 	FakeChannel: class {
 		onmessage: (payload: unknown) => void = () => {};
@@ -292,7 +293,8 @@ describe('ModuleConnection', () => {
 				{ id: 5, kind: 'showMeter', source: { instance: 'deck-a', interface: DECK } },
 				{ id: 6, kind: 'ask', question: QUESTION },
 				{ id: 7, kind: 'openDialog', dialog: DIALOG },
-				{ id: 8, kind: 'closeDialog' }
+				{ id: 8, kind: 'closeDialog' },
+				{ id: 10, kind: 'nameWindow', name: { text: 'Main' } }
 			];
 
 			await dialogPage.sends(rpc(9, 'deck-a', 'play'), ...refused);
@@ -1038,6 +1040,84 @@ describe('ModuleConnection', () => {
 
 			expect(page.received.slice(1)).toEqual([
 				{ kind: 'refused', id: 200, error: { kind: 'busy' } }
+			]);
+		});
+	});
+
+	describe('the names of its window', () => {
+		const named = (id: number, text: string): PageRequest => ({
+			id,
+			kind: 'nameWindow',
+			name: { text }
+		});
+
+		it('go to the host one at a time, and the page hears what came of each', async () => {
+			commands.moduleNameWindow
+				.mockResolvedValueOnce('Main')
+				.mockRejectedValueOnce({ kind: 'busy' })
+				.mockResolvedValueOnce(null);
+
+			await page.sends(named(1, 'Main'), named(2, 'Other'), {
+				id: 3,
+				kind: 'nameWindow',
+				name: { firstFreeOf: ['A'] }
+			});
+
+			expect(commands.moduleNameWindow.mock.calls).toEqual([
+				['window-1', { text: 'Main' }],
+				['window-1', { text: 'Other' }],
+				['window-1', { firstFreeOf: ['A'] }]
+			]);
+			expect(page.about(1)).toEqual([{ kind: 'answered', id: 1, value: 'Main' }]);
+			expect(page.about(2)).toEqual([{ kind: 'refused', id: 2, error: { kind: 'busy' } }]);
+			expect(page.about(3)).toEqual([{ kind: 'answered', id: 3, value: null }]);
+		});
+
+		it('are the last one of each while the host is at work, and only a first free one waits with 16', async () => {
+			let answer: (name: string) => void = () => {};
+			commands.moduleNameWindow.mockReturnValueOnce(
+				new Promise<string>((resolve) => (answer = resolve))
+			);
+			const pick = (id: number): PageRequest => ({
+				id,
+				kind: 'nameWindow',
+				name: { firstFreeOf: ['A'] }
+			});
+
+			await page.sends(...Array.from({ length: 30 }, (_, id) => named(id, `${id}`)));
+			expect(commands.moduleNameWindow).toHaveBeenCalledOnce();
+			expect(page.about(1)).toEqual([{ kind: 'answered', id: 1, value: null }]);
+			expect(page.about(29)).toEqual([]);
+			await page.sends(...Array.from({ length: 17 }, (_, id) => pick(30 + id)), named(47, 'Last'));
+			expect(page.about(45)).toEqual([{ kind: 'refused', id: 45, error: { kind: 'busy' } }]);
+
+			commands.moduleNameWindow.mockImplementation(async (_windowId, name) =>
+				'text' in name ? name.text : 'A'
+			);
+			answer('0');
+			await settled();
+
+			const names = commands.moduleNameWindow.mock.calls.map(([, name]) => name);
+			expect(names.slice(0, 3)).toEqual([{ text: '0' }, { text: '29' }, { firstFreeOf: ['A'] }]);
+			expect(names.at(-1)).toEqual({ text: 'Last' });
+			expect(page.about(0)).toEqual([{ kind: 'answered', id: 0, value: '0' }]);
+			expect(page.about(47)).toEqual([{ kind: 'answered', id: 47, value: 'Last' }]);
+		});
+
+		it('do not come from a page that is gone', async () => {
+			let answer = () => {};
+			commands.moduleNameWindow.mockReturnValueOnce(
+				new Promise<void>((resolve) => (answer = resolve))
+			);
+			await page.sends(named(1, 'Old'), named(2, 'Older'));
+
+			page.open();
+			answer();
+			await page.sends(named(1, 'New'));
+
+			expect(commands.moduleNameWindow.mock.calls).toEqual([
+				['window-1', { text: 'Old' }],
+				['window-1', { text: 'New' }]
 			]);
 		});
 	});

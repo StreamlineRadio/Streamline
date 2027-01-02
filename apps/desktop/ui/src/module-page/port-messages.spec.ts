@@ -55,7 +55,9 @@ describe('the requests of a page', () => {
 		{ id: 11, kind: 'openDialog', dialog: { width: 160, height: 40, value: null } },
 		{ id: 11, kind: 'openDialog', dialog: { width: 900, height: 600 } },
 		{ id: 12, kind: 'closeDialog' },
-		{ id: 12, kind: 'closeDialog', answer: { name: 'Outro' } }
+		{ id: 12, kind: 'closeDialog', answer: { name: 'Outro' } },
+		{ id: 13, kind: 'nameWindow', name: { text: '' } },
+		{ id: 13, kind: 'nameWindow', name: { firstFreeOf: ['A', 'B'] } }
 	])('come out as they went in: $kind', (request) => {
 		expect(readRequest(writeRequest(request))).toEqual(request);
 	});
@@ -128,6 +130,13 @@ describe('the requests of a page', () => {
 		{ id: 1, kind: 'openDialog', dialog: { ...DIALOG, height: 601 } },
 		{ id: 1, kind: 'openDialog', dialog: { ...DIALOG, height: '160' } },
 		{ id: 1, kind: 'openDialog', dialog: { ...DIALOG, title: 7 } },
+		{ id: 1, kind: 'nameWindow' },
+		{ id: 1, kind: 'nameWindow', name: 'Main' },
+		{ id: 1, kind: 'nameWindow', name: {} },
+		{ id: 1, kind: 'nameWindow', name: { text: 7 } },
+		{ id: 1, kind: 'nameWindow', name: { text: { html: '' } } },
+		{ id: 1, kind: 'nameWindow', name: { firstFreeOf: 'ABC' } },
+		{ id: 1, kind: 'nameWindow', name: { firstFreeOf: ['A', 7] } },
 		{ id: 1, kind: 'reboot' },
 		{ id: 'one', kind: 'acknowledge' },
 		null

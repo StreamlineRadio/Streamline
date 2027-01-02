@@ -6,4 +6,6 @@ hostApi = "^1.1.0"
 kind = "window"
 
 [ui]
+# The title of the window starts with the name of the plugin, unless you choose another text. It needs hostApi = "^1.2.0".
+# title = "Player"
 defaultSize = { width = 360, height = 240 }

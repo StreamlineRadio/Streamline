@@ -145,6 +145,11 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi | DialogHos
 			send(id, { kind: 'showToast', toast });
 			return () => send(id, { kind: 'closeToast' });
 		},
+		windowName: {
+			set: async (text) => void (await ask({ kind: 'nameWindow', name: { text } })),
+			setFirstFree: async (names) =>
+				(await ask({ kind: 'nameWindow', name: { firstFreeOf: [...names] } })) as string | null
+		},
 		ask: async (question) => (await askInDialog({ kind: 'ask', question })) === true,
 		openDialog: (dialog) => askInDialog({ kind: 'openDialog', dialog }),
 		dragSongs: (element, songsAt) =>

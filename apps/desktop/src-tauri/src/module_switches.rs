@@ -186,6 +186,7 @@ pub fn follow_layout(lifecycle: &Arc<ModuleLifecycle>, layouts: &Layouts) {
             .map(|instance| ModuleWindow {
                 id: instance.id,
                 module_id: instance.module_id,
+                title: instance.title,
                 settings_json: instance.settings_json,
             })
             .collect()
@@ -245,7 +246,7 @@ pub(crate) mod tests {
     use streamline_db::Writer;
     use streamline_plugin_host::{
         CompileCache, Folders, InstalledPackage, LifecycleParts, MODULE_INTERFACE, ModuleUis,
-        Modules, UnpackCache, test_hooks,
+        Modules, Package, UnpackCache, test_hooks,
     };
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
@@ -255,7 +256,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::deck;
     use crate::decks::tests::Rig;
+    use crate::module_commands::pop_out_label;
     use crate::page_watch::OpeningWindows;
+    use crate::plugin_installs::{self, tests::JINGLES};
     use crate::ui_messages::{self, MESSAGE_FILES};
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -722,5 +725,49 @@ pub(crate) mod tests {
         assert_eq!(load_again(&pop_out, "deck-a"), Value::Null);
         assert_eq!(load_again(&pop_out, "deck-b"), json!({"kind": "denied"}));
         assert_eq!(load_again(&fixture.window, "deck-b"), Value::Null);
+    }
+
+    #[test]
+    fn a_page_names_its_window_and_a_pop_out_only_its_own() {
+        let fixture = Fixture::new();
+        let package = fixture.folder.path().join("jingles.slplugin");
+        plugin_installs::tests::write_package(&package, JINGLES, "1.0.0");
+        let lifecycle = fixture.app.state::<Arc<ModuleLifecycle>>();
+        lifecycle.installed([InstalledPackage {
+            id: JINGLES.parse().unwrap(),
+            version: "1.0.0".to_owned(),
+            sha256: Package::read(&package).unwrap().sha256().to_owned(),
+            path: package,
+        }]);
+        let [window_a, window_b, named_by_user] = [(); 3].map(|()| fixture.add_window(JINGLES));
+        let pop_out = open(&fixture.app, &pop_out_label(&window_a));
+        let rename = json!({"instanceId": named_by_user, "title": "Small"});
+        invoke(&fixture.window, "layout_rename_instance", rename);
+        let name = |window, id: &str, name| {
+            let args = json!({"windowId": id, "name": name});
+            invoke(window, "module_name_window", args)
+        };
+        let unavailable = json!({"kind": "unavailable"});
+        let deadline = Instant::now() + WAIT;
+        while name(&pop_out, &window_a, json!({"text": " Wide "})) == unavailable {
+            assert!(Instant::now() < deadline, "it doesn't run");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let free = |names: &[&str]| json!({"firstFreeOf": names});
+        assert_eq!(name(&pop_out, &window_a, free(&["Wide"])), "Wide");
+        let denied = json!({"kind": "denied"});
+        assert_eq!(name(&pop_out, &window_b, free(&["Other"])), denied);
+        let names = free(&["Wide", "Small", "Other"]);
+        assert_eq!(name(&fixture.window, &window_b, names), "Other");
+        let taken = name(&fixture.window, &window_b, free(&["Wide", "Small"]));
+        assert_eq!(taken, Value::Null);
+        for number in 0..50 {
+            let text = number.to_string();
+            assert_eq!(name(&pop_out, &window_a, json!({"text": text})), text);
+        }
+        let refused = name(&pop_out, &window_a, free(&["First"]));
+        assert_eq!(refused, json!({"kind": "busy"}));
+        assert_eq!(name(&fixture.window, "gone", free(&["Other"])), unavailable);
     }
 }

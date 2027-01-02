@@ -3,9 +3,9 @@
 //! A plugin is a type that implements [`Module`], which [`module!`] makes the logic of the crate.
 //! It follows what others show with [`state`], and has the interfaces of the app in [`deck`],
 //! [`library`], [`master`] and [`now_playing_source`]. [`generate!`] is for the commands of its own.
-//! For itself it has [`log`], [`settings`], [`timers`], [`messages`], [`http`], [`folders`], its
-//! [`instance_id`], and [`text`] in the [`language`] of the user. What takes long runs next to it with
-//! [`background`].
+//! For itself it has [`log`], [`settings`], [`timers`], [`messages`], [`window_name`], [`http`],
+//! [`folders`], its [`instance_id`], and [`text`] in the [`language`] of the user. What takes long
+//! runs next to it with [`background`].
 //!
 //! `sdk/examples/hello-module` in the repository of Streamline is a whole one, and
 //! `docs/plugins/rust-sdk.md` tells how to start.
@@ -29,6 +29,7 @@ pub mod bindings {
                 import streamline:host/settings@1.0.0;
                 import streamline:host/timers@1.0.0;
                 import streamline:host/messages@1.0.0;
+                import streamline:host/window-name@1.0.0;
                 import streamline:host/http@1.0.0;
                 import streamline:host/folders@1.0.0;
                 import streamline:host/background@1.0.0;
@@ -65,6 +66,7 @@ pub mod settings;
 pub mod state;
 mod texts;
 pub mod timers;
+pub mod window_name;
 
 /// The id of this instance, as others see it: that of its window. An instance that is there for all
 /// windows of the plugin, or that has no window, has the id of the plugin.

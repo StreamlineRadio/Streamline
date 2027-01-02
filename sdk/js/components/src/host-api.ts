@@ -116,6 +116,35 @@ export interface HostApi {
 			listener: (message: StateMessage<Name>) => void
 		): () => void;
 	};
+	/**
+	 * The name of this window: the part of its title that comes after the `title` in the manifest, such
+	 * as "A" in "Deck: A". The user can give the window another name, which always wins. Once they empty
+	 * that one, yours is back. Streamline keeps the name with the window, also for the next time that it
+	 * starts.
+	 *
+	 * A window gets 10 names at once, and one more every second after that. Both reject with a
+	 * `HostError` when the module isn't running.
+	 */
+	readonly windowName: {
+		/**
+		 * Shows this name. Give it in the language of the user. It is one line: over 100 characters it is
+		 * cut off, and characters that nobody sees are left out. An empty text takes the name off, and the
+		 * window has the `windowName` of the manifest again if there is one.
+		 *
+		 * Of the names that come too quickly only the last one waits, and the window has it as soon as
+		 * there is a place again.
+		 */
+		set(name: string): Promise<void>;
+		/**
+		 * Shows the first of these names that no other window of the module in the layout has, also not one
+		 * that the user gave. Gives that name, or `null` when none is free. A window that has one of them
+		 * already keeps it, so you can do this each time that the page opens. Only the first 1,000 count.
+		 *
+		 * Rejects with the kind `busy` when the window had its names for now. A name of `set` that waits is
+		 * gone after this.
+		 */
+		setFirstFree(names: readonly string[]): Promise<string | null>;
+	};
 	/** Shows a message in this window, and returns the function that closes it. */
 	readonly showToast: ShowToast;
 	/**
@@ -162,7 +191,7 @@ export interface HostApi {
 
 export type CoverSize = 64 | 256;
 
-/** The texts show as they are, never as HTML. Streamline puts the name of the module before the title. */
+/** The texts show as they are, never as HTML. Streamline puts the title of the window before the title. */
 export interface ModuleQuestion {
 	title?: string;
 	/** The only one with line breaks. */
@@ -176,7 +205,7 @@ export interface ModuleQuestion {
 }
 
 export interface ModuleDialog {
-	/** Shows after the name of the module. */
+	/** Shows after the title of the window. */
 	title?: string;
 	/** Of the page, in pixels: from 160 to 900. It is narrower in a small window. */
 	width: number;

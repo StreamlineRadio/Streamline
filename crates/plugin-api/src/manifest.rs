@@ -93,9 +93,14 @@ pub enum Kind {
     Headless,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WindowUi {
+    /// See [`Manifest::window_title`].
+    pub title: Option<Text>,
+    /// What comes after the title until the user gives a window a name, such as "A" in "Deck: A".
+    /// The module can also make one while it runs.
+    pub window_name: Option<Text>,
     /// The size of a new window.
     pub default_size: Size,
     /// The size a window can't get smaller than.
@@ -523,6 +528,13 @@ impl Manifest {
         never_tested(&self.host_api, host_api)
     }
 
+    /// The part of the title of its windows that the user can't change, such as "Deck" in "Deck: A".
+    /// Without one of its own it is the name of the module.
+    pub fn window_title(&self) -> &Text {
+        let title = self.ui.as_ref().and_then(|ui| ui.title.as_ref());
+        title.unwrap_or(&self.name)
+    }
+
     /// Whether a setting has one value for all windows of the module. Otherwise the user can
     /// give a window a value of its own, and the module a default for the others.
     ///
@@ -882,6 +894,8 @@ kind = "headless"
         assert_eq!(
             manifest.ui,
             Some(WindowUi {
+                title: None,
+                window_name: None,
                 default_size: Size {
                     width: 480,
                     height: 320
@@ -2086,6 +2100,67 @@ type = "sidechain"
                 &name(not_a_text),
                 &["line 3", "a text, or one per language"],
             );
+        }
+    }
+
+    fn with_ui(fields: &str) -> String {
+        format!("{WINDOW}{fields}\n")
+    }
+
+    #[test]
+    fn the_title_of_a_window_starts_with_the_name_of_the_module_unless_it_has_another_title() {
+        let title = |fields: &str| {
+            let manifest = Manifest::parse(&with_ui(fields)).unwrap();
+            ["en", "nl", "de"]
+                .map(|language| manifest.window_title().in_language(language).to_owned())
+        };
+
+        assert_eq!(title(""), ["Jingles"; 3]);
+        assert_eq!(title("title = \"Player\""), ["Player"; 3]);
+        assert_eq!(
+            title("title = { en = \"Player\", nl = \"Speler\" }"),
+            ["Player", "Speler", "Player"]
+        );
+    }
+
+    #[test]
+    fn a_window_can_start_with_a_name_after_its_title() {
+        let name = |fields: &str| {
+            let ui = Manifest::parse(&with_ui(fields)).unwrap().ui.unwrap();
+            ui.window_name.map(|name| name.in_language("nl").to_owned())
+        };
+
+        assert_eq!(name(""), None);
+        assert_eq!(name("windowName = \"Main\""), Some("Main".to_owned()));
+        assert_eq!(
+            name("windowName = { en = \"Main\", nl = \"Hoofd\" }"),
+            Some("Hoofd".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_title_and_the_name_of_a_window_are_texts_that_the_app_can_show() {
+        let too_long = "a".repeat(101);
+        for field in ["title", "windowName"] {
+            for text in [
+                "",
+                "   ",
+                "two\\nlines",
+                "Al\\u200Bice",
+                "\\u202Eecila",
+                &too_long,
+            ] {
+                assert_refused(
+                    &with_ui(&format!("{field} = \"{text}\"")),
+                    &["line 11", field, "one line of 1 to 100 characters"],
+                );
+            }
+            assert_refused(
+                &with_ui(&format!("{field} = {{ nl = \"Speler\" }}")),
+                &["line 11", field, "`en`"],
+            );
+            let longest = format!("{field} = \"{}\"", "é".repeat(100));
+            assert!(Manifest::parse(&with_ui(&longest)).is_ok());
         }
     }
 

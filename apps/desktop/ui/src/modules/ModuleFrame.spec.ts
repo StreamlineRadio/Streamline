@@ -74,6 +74,12 @@ async function receive(source: Window | null, data: unknown) {
 const says = (frame: HTMLIFrameElement, event: PageMessage['event'], moduleId = MODULE_ID) =>
 	receive(frame.contentWindow, { moduleId, event });
 
+/** Such as the page of an error. */
+async function loadsWithoutPage(frame: HTMLIFrameElement) {
+	await fireEvent.load(frame);
+	await vi.advanceTimersByTimeAsync(1000);
+}
+
 const isShown = (frame: HTMLIFrameElement) => !frame.classList.contains('invisible');
 
 describe('ModuleFrame', () => {
@@ -144,18 +150,62 @@ describe('ModuleFrame', () => {
 	});
 
 	it('says so when there is no page for the module', async () => {
+		vi.useFakeTimers();
 		const { frame } = await renderFrame();
 
-		await fireEvent.load(frame);
+		await loadsWithoutPage(frame);
+		vi.useRealTimers();
 
 		expect(isShown(frame)).toBe(false);
 		expect(screen.getByRole('status')).toHaveTextContent(FAILURE);
 	});
 
-	it('takes the word of a page that comes after the frame has loaded', async () => {
+	it('does not say that before the page had a moment to say that it is there', async () => {
+		vi.useFakeTimers();
 		const { frame } = await renderFrame();
 
 		await fireEvent.load(frame);
+		await vi.advanceTimersByTimeAsync(900);
+		expect(screen.getByRole('status')).toHaveTextContent('Loading the module…');
+		await says(frame, 'opened');
+		await vi.advanceTimersByTimeAsync(5000);
+		vi.useRealTimers();
+
+		expect(screen.getByRole('status')).toHaveTextContent('Loading the module…');
+	});
+
+	// After a page that hung, WebKitGTK only ends it when no script of the app comes due meanwhile.
+	it('waits no longer once the page says that it is there, before or after the frame has loaded', async () => {
+		vi.useFakeTimers();
+		const { frame } = await renderFrame();
+		await fireEvent.load(frame);
+		const whileItWaits = vi.getTimerCount();
+
+		await says(frame, 'opened');
+		expect(vi.getTimerCount()).toBe(whileItWaits - 1);
+		await fireEvent.load(frame);
+		expect(vi.getTimerCount()).toBe(whileItWaits - 1);
+		vi.useRealTimers();
+	});
+
+	it('starts over with the next run while the page of the last one is still awaited', async () => {
+		vi.useFakeTimers();
+		const { frame, rerender } = await renderFrame();
+		await fireEvent.load(frame);
+
+		await rerender({ run: 2 });
+		await vi.advanceTimersByTimeAsync(5000);
+		vi.useRealTimers();
+
+		expect(screen.getByRole('status')).toHaveTextContent('Loading the module…');
+	});
+
+	it('takes the word of a page that comes long after the frame has loaded', async () => {
+		vi.useFakeTimers();
+		const { frame } = await renderFrame();
+
+		await loadsWithoutPage(frame);
+		vi.useRealTimers();
 		await says(frame, 'opened');
 		expect(screen.getByRole('status')).toHaveTextContent('Loading the module…');
 		await says(frame, 'loaded');
@@ -441,9 +491,11 @@ describe('ModuleFrame', () => {
 		});
 
 		it('says that the page is missing when it does not load', async () => {
+			vi.useFakeTimers();
 			const { frame, dialog } = await renderInDialog();
 
-			await fireEvent.load(frame);
+			await loadsWithoutPage(frame);
+			vi.useRealTimers();
 
 			expect(dialog.setMissing).toHaveBeenLastCalledWith(true);
 			expect(screen.getByRole('status')).toHaveTextContent(FAILURE);

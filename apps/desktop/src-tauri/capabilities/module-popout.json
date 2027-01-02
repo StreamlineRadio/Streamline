@@ -11,6 +11,7 @@
 		"allow-module-may-drag-songs",
 		"allow-module-drag-input",
 		"allow-module-load-again",
+		"allow-module-name-window",
 		"allow-module-opening",
 		"allow-store-ack",
 		"allow-store-subscribe"

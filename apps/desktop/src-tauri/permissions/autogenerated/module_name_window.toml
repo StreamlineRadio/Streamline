@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-name-window"
+description = "Enables the module_name_window command without any pre-configured scope."
+commands.allow = ["module_name_window"]
+
+[[permission]]
+identifier = "deny-module-name-window"
+description = "Denies the module_name_window command without any pre-configured scope."
+commands.deny = ["module_name_window"]

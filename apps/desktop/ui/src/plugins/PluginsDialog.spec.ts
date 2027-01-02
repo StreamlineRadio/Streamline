@@ -51,6 +51,7 @@ const listed = (overrides: Partial<ListedModule> = {}): ListedModule => ({
 	enabled: true,
 	hidden: false,
 	name: { en: 'Jingles', nl: 'Jingles en meer' },
+	title: { en: 'Jingles' },
 	author: 'Alice Radio',
 	version: '2.1.0',
 	sha256: 'ab',
@@ -430,6 +431,55 @@ describe('PluginsDialog', () => {
 				expect(screen.queryByRole('region', { name: FILES })).not.toBeInTheDocument()
 			);
 			await vi.waitFor(() => expect(closeButton()).toHaveFocus());
+		});
+
+		it('leaves the list its height when a file goes before its plugin is there', async () => {
+			pluginFolderFiles.mockResolvedValue(['jingles.slplugin']);
+			const { rerender } = renderList({ [DECK]: deck });
+			await screen.findByText('jingles.slplugin');
+			const content = section('Part of Streamline').parentElement!;
+			expect(content.style.minHeight).toBe('');
+
+			vi.spyOn(content, 'offsetHeight', 'get').mockReturnValue(600);
+			pluginFolderFiles.mockResolvedValue([]);
+			await fireEvent.focus(window);
+			await vi.waitFor(() => expect(screen.queryByText('jingles.slplugin')).toBeNull());
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			expect(content.style.minHeight).toBe('600px');
+
+			await rerender({ modules: { [DECK]: deck, [JINGLES]: listed() } });
+			await vi.waitFor(() => expect(content.style.minHeight).toBe(''));
+		});
+
+		it('leaves the list its height for a moment only when a file goes without a plugin', async () => {
+			pluginFolderFiles.mockResolvedValueOnce(['jingles.slplugin']);
+			renderList({ [DECK]: deck });
+			await screen.findByText('jingles.slplugin');
+			const content = section('Part of Streamline').parentElement!;
+
+			await fireEvent.focus(window);
+
+			expect(content.style.minHeight).not.toBe('');
+			await vi.waitFor(() => expect(content.style.minHeight).toBe(''), 3000);
+			expect(screen.queryByText('jingles.slplugin')).toBeNull();
+		});
+
+		it('leaves the list where the user scrolled it while it was read', async () => {
+			renderList({ [DECK]: deck });
+			const content = section('Part of Streamline').parentElement!;
+			const scroller = content.parentElement!;
+			await vi.waitFor(() => expect(content.style.minHeight).toBe(''));
+			let giveFiles: (files: string[]) => void = () => {};
+			pluginFolderFiles.mockReturnValueOnce(new Promise((resolve) => (giveFiles = resolve)));
+			scroller.scrollTop = 34;
+			await fireEvent.focus(window);
+
+			scroller.scrollTop = 120;
+			giveFiles(['jingles.slplugin']);
+			await screen.findByText('jingles.slplugin');
+			await vi.waitFor(() => expect(content.style.minHeight).toBe(''), 3000);
+
+			expect(scroller.scrollTop).toBe(120);
 		});
 
 		it('is read again when other plugins are installed, and not for any other change', async () => {

@@ -31,7 +31,7 @@
 	import ModuleMessages from './modules/ModuleMessages.svelte';
 	import ModuleWindow from './modules/ModuleWindow.svelte';
 	import { pluginSettings } from './modules/plugin-settings';
-	import { windowTitle } from './modules/window-title';
+	import { moduleName, windowTitle } from './modules/window-title';
 	import { m } from './paraglide/messages.js';
 	import InstallPlugin from './plugins/InstallPlugin.svelte';
 	import { PluginList } from './plugins/plugin-list.svelte';
@@ -139,11 +139,26 @@
 		return !listed || (listed.enabled && !listed.hidden);
 	}
 
-	/** A plugin that isn't installed any more still says its name in its window. */
+	const moduleIn = (windowId: string) =>
+		store.state(windowId, 'streamline:module@1') as ModuleState | undefined;
+
+	/** What comes after the name of the module: that of the user, or else that of the module. */
+	const ownTitleOf = ({ id, title }: ModuleInstance) => title || (moduleIn(id)?.windowName ?? '');
+
+	/** The window of a plugin that isn't installed any more keeps its title. */
 	function titleOf(moduleWindow: ModuleInstance) {
 		const { id, moduleId } = moduleWindow;
-		const missing = store.state(id, 'streamline:module@1') as ModuleState | undefined;
-		return windowTitle(moduleWindow, listedModules?.[moduleId]?.name ?? missing?.name);
+		const title = ownTitleOf(moduleWindow);
+		return windowTitle(
+			{ moduleId, title },
+			listedModules?.[moduleId]?.title ?? moduleIn(id)?.title
+		);
+	}
+
+	function pluginNameOf({ id, moduleId }: ModuleInstance) {
+		const listed = listedModules?.[moduleId];
+		if (listed?.builtIn) return undefined;
+		return moduleName(moduleId, listed?.name ?? moduleIn(id)?.name);
 	}
 
 	function closingNote({ id, moduleId }: ModuleInstance, isLast: boolean): ClosingNote | undefined {
@@ -224,6 +239,7 @@
 		<WindowManager
 			bind:this={windowManager}
 			{titleOf}
+			{pluginNameOf}
 			{closingNote}
 			{isShown}
 			{modules}

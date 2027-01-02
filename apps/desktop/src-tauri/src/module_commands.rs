@@ -1,7 +1,7 @@
 //! The commands of the modules. `module_rpc` is the way from the UI of a module to its logic, and to
 //! that of others: `hostApi.rpc`. `module_subscribe` is the way back: `hostApi.state.subscribe`. The
-//! others turn modules on and off, load one again that stopped, tell which one opens its page, and
-//! close the messages of those without a window.
+//! others turn modules on and off, load one again that stopped, name its window, tell which one opens its
+//! page, and close the messages of those without a window.
 
 use std::sync::Arc;
 
@@ -11,7 +11,9 @@ use specta::Type;
 use specta_typescript::Unknown;
 use streamline_core::store::StoreUpdate;
 use streamline_plugin_api::interfaces;
-use streamline_plugin_host::{CommandError, ModuleLifecycle, Modules, SwitchError};
+use streamline_plugin_host::{
+    CommandError, ModuleLifecycle, Modules, NameError, NewWindowName, SwitchError,
+};
 use tauri::ipc::Channel;
 use tauri::{Manager, Runtime, Webview};
 use tokio::sync::oneshot;
@@ -224,6 +226,26 @@ pub async fn module_load_again<R: Runtime>(
         .state::<Arc<ModuleLifecycle>>()
         .load_again(&window_id);
     Ok(())
+}
+
+/// Gives the window `window_id` the name that its module has for it, which shows until the user gives it
+/// another one. Returns the name that it has now, or has within a second or so when names come too
+/// quickly, and null when the other windows of the module have all of the names to pick from. A pop-out
+/// can only do this for its own window.
+#[tauri::command]
+pub async fn module_name_window<R: Runtime>(
+    webview: Webview<R>,
+    window_id: String,
+    name: NewWindowName,
+) -> Result<Option<String>, CommandError> {
+    instance_in(&webview, &window_id)?;
+    let lifecycle = webview.state::<Arc<ModuleLifecycle>>();
+    match lifecycle.name_window(&window_id, &name) {
+        Ok(name) => Ok(Some(name)),
+        Err(NameError::AllTaken) => Ok(None),
+        Err(NameError::Busy) => Err(CommandError::Busy),
+        Err(NameError::NoWindow | NameError::NotRunning) => Err(CommandError::Unavailable),
+    }
 }
 
 /// The page tells which of its windows opens the page of its module, before it does, and `None` when

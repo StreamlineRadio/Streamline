@@ -9,7 +9,7 @@ import type {
 	SongDragPoint,
 	StateSource
 } from '@streamline/components';
-import type { CommandError, StoreUpdate } from '../lib/bindings';
+import type { CommandError, NewWindowName, StoreUpdate } from '../lib/bindings';
 import type { Theme } from '../lib/theme';
 import type { Rect } from '../windows/geometry';
 
@@ -44,7 +44,8 @@ export type PageQuestion =
 	| { kind: 'hideMeter' }
 	| { kind: 'ask'; question: ModuleQuestion }
 	| { kind: 'openDialog'; dialog: ModuleDialog }
-	/** Of the page in the settings dialog. A page in a dialog has no toasts, songs or meters. */
+	| { kind: 'nameWindow'; name: NewWindowName }
+	/** Of the page in the settings dialog. A page in a dialog has no toasts, songs, meters or name. */
 	| { kind: 'saveSetting'; key: string; value: SettingValue }
 	/** Of the page in a dialog that the module opened. */
 	| { kind: 'closeDialog'; answer?: unknown }
@@ -173,6 +174,11 @@ function isDialog(data: unknown): data is ModuleDialog {
 	return isTextOrNothing(title) && isWithin(width, DIALOG_WIDTH) && isWithin(height, DIALOG_HEIGHT);
 }
 
+function isWindowName(data: unknown): data is NewWindowName {
+	const { text, firstFreeOf } = (data ?? {}) as Record<string, unknown>;
+	return isText(text) || (Array.isArray(firstFreeOf) && firstFreeOf.every(isText));
+}
+
 function isPageRequest(data: unknown): data is PageRequest {
 	const request = (data ?? {}) as Record<string, unknown>;
 	if (!Number.isSafeInteger(request.id)) return false;
@@ -203,6 +209,8 @@ function isPageRequest(data: unknown): data is PageRequest {
 			return isQuestion(request.question);
 		case 'openDialog':
 			return isDialog(request.dialog);
+		case 'nameWindow':
+			return isWindowName(request.name);
 		case 'saveSetting':
 			return isText(request.key) && isSettingValue(request.value);
 		case 'setUnsaved':

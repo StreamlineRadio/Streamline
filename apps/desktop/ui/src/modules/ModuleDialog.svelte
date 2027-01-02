@@ -9,12 +9,12 @@
 	import { isolated } from './shown-text';
 
 	/**
-	 * A dialog that a module opened from its window. The title starts with the name of the module, and
-	 * its id is above that, so nobody takes it for a dialog of Streamline.
+	 * A dialog that a module opened from its window. The title starts as that of the window, and the id
+	 * of the module is above it, so nobody takes it for a dialog of Streamline.
 	 */
 	let {
 		opened,
-		name,
+		windowTitle,
 		windowId,
 		moduleId,
 		run,
@@ -22,7 +22,8 @@
 		store
 	}: {
 		opened: OpenDialog;
-		name: string;
+		/** The part that every window of the module has. */
+		windowTitle: string;
 		windowId: string;
 		moduleId: string;
 		run: number | null;
@@ -34,7 +35,7 @@
 	const BESIDE_PAGE = 34;
 
 	const titled = (title?: string) =>
-		title ? m.window_title({ name: isolated(name), title }) : isolated(name);
+		title ? m.window_title({ name: isolated(windowTitle), title }) : isolated(windowTitle);
 
 	const withAnswer = (inDialog: PageInDialog, title = '', value: unknown): PageOfDialog => ({
 		...inDialog,

@@ -302,6 +302,19 @@ describe('the rest of a fake hostApi', () => {
 		expect(fake.toasts).toEqual([{ kind: 'error', text: 'No' }]);
 	});
 
+	it('keeps the name that the window gives itself, where no other window has one', async () => {
+		const fake = fakeHostApi();
+		expect(fake.windowName).toBe('');
+
+		await fake.hostApi.windowName.set('Headphones');
+		expect(fake.windowName).toBe('Headphones');
+
+		await expect(fake.hostApi.windowName.setFirstFree(['A', 'B'])).resolves.toBe('A');
+		expect(fake.windowName).toBe('A');
+		await expect(fake.hostApi.windowName.setFirstFree([])).resolves.toBeNull();
+		expect(fake.windowName).toBe('A');
+	});
+
 	it('cancels a question, closes a dialog and has nothing to drag, draw or show', async () => {
 		const { hostApi } = fakeHostApi();
 		const element = document.createElement('div');

@@ -666,6 +666,7 @@ mod tests {
         ModuleWindow {
             id: id.to_owned(),
             module_id: LOGGER.to_owned(),
+            title: String::new(),
             settings_json: "{}".to_owned(),
         }
     }
@@ -777,7 +778,9 @@ mod tests {
         let refused = rig.install(package(&[
             file(
                 "manifest.toml",
-                manifest(LOGGER, "3.0.0").replace("Alice", "Carol"),
+                manifest(LOGGER, "3.0.0")
+                    .replace("Alice", "Carol")
+                    .replace("Logger", "Other"),
             ),
             stored_file("logic.wasm", "not a component"),
         ]));
@@ -786,6 +789,8 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(rig.listed_author(LOGGER), "Bob");
+        rig.can_run(LOGGER).unwrap();
+        assert_eq!(rig.state(LOGGER)["title"]["en"], "Logger");
     }
 
     #[test]
@@ -1562,6 +1567,7 @@ mod tests {
         let window = ModuleWindow {
             id: "window-1".to_owned(),
             module_id: LOGGER.to_owned(),
+            title: String::new(),
             settings_json: "{}".to_owned(),
         };
         rig.lifecycle.follow(|| vec![window.clone()]);

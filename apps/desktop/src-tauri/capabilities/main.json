@@ -74,6 +74,7 @@
 		"allow-module-set-enabled",
 		"allow-module-set-hidden",
 		"allow-module-load-again",
+		"allow-module-name-window",
 		"allow-module-message-close",
 		"allow-plugin-folder-files",
 		"allow-plugin-folder-install",

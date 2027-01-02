@@ -424,7 +424,9 @@ describe('the settings of modules, in the real app', () => {
 		await app.ui.reload();
 		await ignoreFocusLossOfTheSystem(app);
 		await waitUntil('the windows', () =>
-			everyWindowHas('iframe:not(.invisible) ~ [role="status"]:empty, button:not([title])')
+			everyWindowHas(
+				'iframe:not(.invisible) ~ [role="status"]:empty, button:not([title], [data-drag-handle])'
+			)
 		);
 	});
 

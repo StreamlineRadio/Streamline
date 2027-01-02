@@ -17,6 +17,7 @@ const {
 	layoutActive,
 	layoutAddInstance,
 	layoutRemoveInstance,
+	layoutRenameInstance,
 	encoderList,
 	encoderSave,
 	encoderStart,
@@ -46,6 +47,7 @@ const {
 	layoutActive: vi.fn(),
 	layoutAddInstance: vi.fn(),
 	layoutRemoveInstance: vi.fn(async () => null),
+	layoutRenameInstance: vi.fn(async (_instanceId: string, title: string) => title),
 	encoderList: vi.fn(),
 	encoderSave: vi.fn(),
 	encoderStart: vi.fn(),
@@ -78,6 +80,7 @@ vi.mock('./lib/bindings', () => ({
 		layoutActive,
 		layoutAddInstance,
 		layoutRemoveInstance,
+		layoutRenameInstance,
 		encoderList,
 		encoderSave,
 		encoderStart,
@@ -382,6 +385,7 @@ describe('App', () => {
 				enabled: true,
 				hidden: false,
 				name: { en: 'Jingles' },
+				title: { en: 'Jingles' },
 				windowSize: size
 			}
 		};
@@ -444,8 +448,109 @@ describe('App', () => {
 			);
 		});
 
+		describe('of a plugin with a title of its own', () => {
+			const player = {
+				...installed['com.alice.jingles'],
+				title: { en: 'Player', nl: 'Speler' }
+			};
+			const withPlayer = listing({ ...installed, 'com.alice.jingles': player });
+			const ofPlugin = (title: string) => ({ ...window('a', 'com.alice.jingles'), title });
+			const titleIs = (title: string) =>
+				vi.waitFor(() => {
+					const windows = [...document.querySelectorAll('[data-window-id]')];
+					expect(windows.map((it) => it.getAttribute('aria-label'))).toEqual([title]);
+				});
+
+			afterEach(() => overwriteGetLocale(() => 'en'));
+
+			it('has that in its title bar and in the questions about it, with the name that the plugin gives', async () => {
+				await open([ofPlugin('')], withPlayer, entry('a', 'module', { windowName: 'Headphones' }));
+				await titleIs('Player: Headphones');
+
+				const question = await askToClose('Player: Headphones');
+				expect(within(question).getByText('Player: Headphones')).toBeInTheDocument();
+
+				const changes = { windowName: 'Speakers' };
+				const ofModule = { instance: 'a', interface: 'streamline:module@1' };
+				subscriptions[0][0].onmessage([
+					{ kind: 'patch', epoch: 1, seq: ++seq, ...ofModule, changes }
+				]);
+				await tick();
+				await titleIs('Player: Speakers');
+				expect(within(question).getByText('Player: Speakers')).toBeInTheDocument();
+			});
+
+			it('follows the language of the app', async () => {
+				overwriteGetLocale(() => 'nl');
+
+				await open([ofPlugin('')], withPlayer, entry('a', 'module', { windowName: null }));
+
+				await titleIs('Speler');
+			});
+
+			it('has the name of the user instead, until that is emptied', async () => {
+				await open(
+					[ofPlugin('Studio')],
+					withPlayer,
+					entry('a', 'module', { windowName: 'Headphones' })
+				);
+				const moduleWindow = await screen.findByRole('region', { name: 'Player: Studio' });
+				vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+
+				await fireEvent.dblClick(within(moduleWindow).getByText('Player: Studio'));
+				const field = screen.getByRole('textbox', { name: 'Window name' });
+				expect(field).toHaveValue('Studio');
+				expect(field).toHaveAttribute('placeholder', 'Player: Headphones');
+				await fireEvent.input(field, { target: { value: '' } });
+				await fireEvent.keyDown(field, { key: 'Enter' });
+
+				await titleIs('Player: Headphones');
+			});
+
+			it('tells the name of the plugin too, also of one that is gone, and not of a built-in module', async () => {
+				const gone = { title: { en: 'Clock' }, name: { en: 'Time of day' } };
+				const deck = { ...window('c', 'streamline.deck'), title: 'A' };
+				await open(
+					[ofPlugin(''), window('b', 'com.bob.clock'), deck],
+					withPlayer,
+					entry('b', 'module', gone)
+				);
+				await screen.findByRole('region', { name: 'Player' });
+				const button = (title: string) =>
+					within(screen.getByRole('region', { name: title })).getByRole('button', { name: title });
+
+				const hint = 'Double-click or press Enter to rename';
+				const ofPluginNamed = (name: string) => `Plugin: \u2068${name}\u2069. ${hint}`;
+				expect(button('Player')).toHaveAccessibleDescription(ofPluginNamed('Jingles'));
+				expect(button('Clock')).toHaveAccessibleDescription(ofPluginNamed('Time of day'));
+				expect(button('Deck: A')).toHaveAccessibleDescription(hint);
+			});
+
+			it('has it in the Modules menu too', async () => {
+				await open([], withPlayer);
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Modules' }));
+				await fireEvent.click(screen.getByRole('menuitem', { name: 'Add new window' }));
+				const menu = screen.getByRole('menu', { name: 'Add new window' });
+
+				await fireEvent.click(within(menu).getByRole('menuitem', { name: 'Player' }));
+
+				expect(await screen.findByRole('region', { name: 'Player' })).toBeInTheDocument();
+			});
+
+			it('keeps it when the plugin is not installed any more', async () => {
+				const gone = { status: 'stopped', stopReason: 'notInstalled', name: { en: 'Jingles' } };
+				await open(
+					[ofPlugin('')],
+					listing({}),
+					entry('a', 'module', { ...gone, title: player.title, windowName: 'Headphones' })
+				);
+
+				await titleIs('Player: Headphones');
+			});
+		});
+
 		it('has the name of a module that is not installed any more in the title of its window', async () => {
-			const gone = { status: 'stopped', stopReason: 'notInstalled', name: { en: 'Clock' } };
+			const gone = { status: 'stopped', stopReason: 'notInstalled', title: { en: 'Clock' } };
 			await open([window('a', 'com.bob.clock')], entry('a', 'module', gone));
 
 			expect(await screen.findByRole('region', { name: 'Clock' })).toBeInTheDocument();

@@ -28,6 +28,11 @@ impl Allowance {
         self.has_at(amount, Instant::now())
     }
 
+    /// When there is more, after it had too little.
+    pub(crate) fn more_at(&self) -> Instant {
+        self.counted + Duration::from_secs(1)
+    }
+
     fn take_at(&mut self, amount: u32, now: Instant) -> bool {
         let has = self.has_at(amount, now);
         if has {

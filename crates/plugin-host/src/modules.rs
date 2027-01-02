@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::mem;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use serde_json::{Map, Value};
 use streamline_core::store::{Store, Subscription};
@@ -27,7 +27,7 @@ use crate::module_state;
 use crate::names::Name;
 use crate::payload::{PayloadError, TypeReader};
 use crate::runtime::{CallError, Ended, Instance, ModuleRuntime, Prepared};
-use crate::{folders, module_texts};
+use crate::{folders, module_texts, window_names};
 
 pub struct Modules {
     store: Arc<Store>,
@@ -187,8 +187,8 @@ impl Modules {
     /// `descriptions` are the interfaces that its package brings.
     ///
     /// `host_functions` puts in the linker what else the module gets from the host. The app is in
-    /// English for the module, which has no texts and finds no folders: those come from the
-    /// [`ModuleLifecycle`](crate::ModuleLifecycle).
+    /// English for the module, which has no texts, finds no folders and can't name its window: those
+    /// come from the [`ModuleLifecycle`](crate::ModuleLifecycle).
     pub async fn load(
         self: &Arc<Self>,
         runtime: &ModuleRuntime,
@@ -201,6 +201,7 @@ impl Modules {
         self.try_to_load(runtime, manifest, descriptions, wasm, attempt, |linker| {
             module_texts::link(linker, Arc::default())?;
             folders::link(linker, Arc::default())?;
+            window_names::link(linker, Weak::new())?;
             host_functions(linker)
         })
         .await

@@ -269,6 +269,7 @@ it('shows the count of the logic and asks for one more', async () => {
 | `commands`                                        | The commands that your window sent, the first one first             |
 | `answer(interface, command, (payload) => answer)` | What a command gives. Throw in there to refuse it                   |
 | `toasts`                                          | The [messages](./ui.md#messages) that are open                      |
+| `windowName`                                      | The [name](./ui.md#the-name-of-your-window) that your window has    |
 
 A command gives `null` until you say otherwise. `fakeHostApi` also takes `instanceId`, `language`, `messages`, `theme` and `liveFields`:
 
@@ -283,7 +284,7 @@ const fake = fakeHostApi({
 
 [Live fields](./ui.md#state), such as the `position` of a deck, reach your window in messages of their own. The fake knows those of the app. Name those of an interface of a plugin in `liveFields`.
 
-A question of `hostApi.ask` is cancelled. To say yes, use `vi.spyOn(fake.hostApi, 'ask').mockResolvedValue(true)`. A dialog closes at once, and there are no songs to drag, no meters and no covers. The fake is for a window, not for a [part of the settings dialog](#a-part-of-the-settings-dialog) or a [page in a dialog](#a-page-in-a-dialog).
+A question of `hostApi.ask` is cancelled. To say yes, use `vi.spyOn(fake.hostApi, 'ask').mockResolvedValue(true)`. A dialog closes at once, and there are no songs to drag, no meters and no covers. There are no other windows either, so `setFirstFree` always takes the first name. The fake is for a window, not for a [part of the settings dialog](#a-part-of-the-settings-dialog) or a [page in a dialog](#a-page-in-a-dialog).
 
 `sdk/examples/hello-window` and `sdk/examples/now-playing` have such a test.
 

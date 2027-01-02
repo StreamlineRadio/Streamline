@@ -66,6 +66,7 @@ export const packModule = (
 		brings = {},
 		isSingleton = false,
 		settings = '',
+		titles = '',
 		name = 'E2E',
 		version = '1.0.0',
 		author = 'E2E'
@@ -75,6 +76,8 @@ export const packModule = (
 		brings?: Record<string, string>;
 		isSingleton?: boolean;
 		settings?: string;
+		/** Goes into the `[ui]` of the manifest as it is. */
+		titles?: string;
 		name?: string;
 		version?: string;
 		author?: string;
@@ -99,6 +102,7 @@ singleton = ${isSingleton}
 implements = ${JSON.stringify(Object.keys(brings))}
 
 [ui]
+${titles}
 defaultSize = { width = 480, height = 320 }
 ${requires.join('')}${settings}`;
 	return pack({
@@ -115,7 +119,7 @@ ${requires.join('')}${settings}`;
  * A `.slplugin` of a module with the logic of `dev/test-module/background`. Its command `act` of
  * `test:background@1` does whatever a test asks, such as show a message. The id has to start with
  * `test.`, because the interface is from there. The module only has a window when it gets a page for
- * one, `index.js`. `settings` goes into the manifest as it is.
+ * one, `index.js`. `settings` goes into the manifest as it is, and `titles` does in its `[ui]`.
  */
 export const packBackgroundModule = (
 	moduleId: string,
@@ -124,8 +128,9 @@ export const packBackgroundModule = (
 	{
 		isSingleton = false,
 		settings = '',
+		titles = '',
 		version = '1.0.0'
-	}: { isSingleton?: boolean; settings?: string; version?: string } = {}
+	}: { isSingleton?: boolean; settings?: string; titles?: string; version?: string } = {}
 ): Buffer => {
 	const hasWindow = 'index.js' in ui;
 	const source = new URL('../../../../dev/test-module/background/', import.meta.url);
@@ -138,7 +143,7 @@ hostApi = "^1.1.0"
 kind = "${hasWindow ? 'window' : 'headless'}"
 singleton = ${isSingleton}
 implements = ["test:background@1"]
-${hasWindow ? '[ui]\ndefaultSize = { width = 480, height = 320 }' : ''}
+${hasWindow ? `[ui]\n${titles}\ndefaultSize = { width = 480, height = 320 }` : ''}
 ${settings}`,
 		'logic.wasm': readFileSync(
 			path.join(targetDir, 'wasm32-wasip2/release/streamline_test_background.wasm')

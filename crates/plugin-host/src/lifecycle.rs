@@ -9,9 +9,10 @@
 //! Nothing here waits for a module. A stop takes the instance away, whatever it is doing.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use semver::Version;
 use serde::Serialize;
@@ -22,16 +23,18 @@ use streamline_core::store::{FieldType, InterfaceSchema, Store};
 use streamline_core::window_defaults;
 use streamline_db::plugins::{self, Plugin};
 use streamline_db::{Connection, Writer, module_instances, module_storage};
-use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, Kind, Manifest, ModuleId};
+use streamline_plugin_api::{HOST_API_VERSION, InterfaceId, Kind, Manifest, ModuleId, Text};
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::AbortHandle;
-use tokio::time::timeout;
+use tokio::time::{sleep_until, timeout};
 use wasmtime::component::Linker;
 
+use crate::allowance::Allowance;
 use crate::compiler::{Attempt, Line, Place};
 use crate::description::broken_interfaces;
 use crate::folders::{DeleteError, OwnFolderError};
+use crate::logic::InstanceKey;
 use crate::module_settings::{ModuleSettings, SettingValues};
 use crate::names::{self, Name};
 use crate::offers::{LoadedPlugin, Obstacle, Offers};
@@ -39,6 +42,7 @@ use crate::package_reader::{PackageReader, ReadPackage};
 use crate::runtime::Ended;
 use crate::settings_form::SettingsForm;
 use crate::switches::{self, Switch};
+use crate::window_names::{self, NameError, NewWindowName, WindowNames};
 use crate::{
     Bundled, CallError, CompileCache, CompileProgram, Crash, Description, Folders, InstanceState,
     Limits, LoadError, Module, ModuleRuntime, ModuleUis, Modules, Package, UiFiles, UnpackCache,
@@ -78,6 +82,8 @@ type HostFunctions = dyn Fn(&mut Linker<InstanceState>) -> wasmtime::Result<()> 
 pub struct ModuleWindow {
     pub id: String,
     pub module_id: String,
+    /// The name that the user gave it, if any.
+    pub title: String,
     /// What the user chose for this window alone, as a JSON object.
     pub settings_json: String,
 }
@@ -141,6 +147,11 @@ pub struct ModuleState {
     /// Only of a plugin that runs, and of a module that is not installed when it was ever read here:
     /// its name by language.
     pub name: Option<Name>,
+    /// Of the same modules: the first part of the title of a window by language, such as "Deck" in
+    /// "Deck: A".
+    pub title: Option<Name>,
+    /// The second part, until the user gives the window a name.
+    pub window_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
@@ -194,6 +205,8 @@ pub struct ListedModule {
     pub hidden: bool,
     /// By language. A built-in module has none: the app has its name.
     pub name: Option<Name>,
+    /// The first part of the title of its windows by language, such as "Deck" in "Deck: A".
+    pub title: Option<Name>,
     /// Who made a plugin, as its manifest says it. Only once it was read here.
     pub author: Option<String>,
     /// Only of a plugin. A built-in module has that of the app.
@@ -302,6 +315,8 @@ pub struct ModuleLifecycle {
 
 #[derive(Default)]
 struct State {
+    /// That of the app.
+    language: String,
     switches: HashMap<String, Switch>,
     /// The plugins by module id. `None` until the app knows which there are.
     installed: Option<HashMap<String, InstalledPackage>>,
@@ -317,6 +332,13 @@ struct State {
     on_trial: Option<String>,
     /// Of every plugin that was ever read here, by module id.
     names: HashMap<String, Name>,
+    /// The first part of the title of a window of each of those.
+    titles: HashMap<String, Name>,
+    /// What a window of each of those is called until the module or the user names it, if the manifest
+    /// says so.
+    first_window_names: HashMap<String, Name>,
+    /// What the plugins call their windows, by module id.
+    window_names: HashMap<String, WindowNames>,
     /// Who made each of those, without the spaces around the name.
     authors: HashMap<String, String>,
     windows: Vec<ModuleWindow>,
@@ -370,6 +392,28 @@ struct Instance {
     status: InstanceStatus,
     task: Task,
     settings: watch::Sender<SettingValues>,
+    /// How many names it may give its windows.
+    naming: Allowance,
+    /// The last name for each window that came too quickly after the others, the first one first. Each
+    /// has the id of the window, or that of the module for all windows of a singleton.
+    waiting_names: Vec<(String, String)>,
+    /// Tells that there is one.
+    has_to_wait: Arc<Notify>,
+}
+
+impl Instance {
+    fn let_wait(&mut self, id: &str, name: &str) {
+        let waiting = self.waiting_names.iter_mut().find(|(it, _)| it == id);
+        match waiting {
+            Some((_, older)) => name.clone_into(older),
+            None => self.waiting_names.push((id.to_owned(), name.to_owned())),
+        }
+        self.has_to_wait.notify_one();
+    }
+
+    fn forget_waiting(&mut self, id: &str) {
+        self.waiting_names.retain(|(it, _)| it != id);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -462,6 +506,39 @@ impl State {
         self.next_run
     }
 
+    /// What the module calls a window.
+    fn window_name(&self, window_id: &str, module_id: &str) -> Option<&String> {
+        let given = self.window_names.get(module_id).map(|names| &names.by_id);
+        let given = given.and_then(|names| names.get(window_id).or_else(|| names.get(module_id)));
+        given.or_else(|| {
+            let first = self.first_window_names.get(module_id)?;
+            first.get(&self.language).or_else(|| first.get("en"))
+        })
+    }
+
+    /// The names that the other windows of a module have or wait for, from the user and from the module.
+    /// A window shows that of the module again once the user empties theirs. With the id of a module,
+    /// which is for a singleton, there are no others.
+    fn taken_names(&self, id: &str, module_id: &str) -> Vec<&String> {
+        let others = self
+            .windows
+            .iter()
+            .filter(|window| window.module_id == module_id && window.id != id && module_id != id);
+        let shown = others.flat_map(|window| {
+            let by_user = Some(&window.title).filter(|title| !title.is_empty());
+            [by_user, self.window_name(&window.id, module_id)]
+        });
+        let running = self
+            .instances
+            .values()
+            .filter(|it| it.module_id == module_id && it.status == InstanceStatus::Running);
+        let waiting = running
+            .flat_map(|instance| &instance.waiting_names)
+            .filter(|(it, _)| it != id && module_id != id)
+            .map(|(_, name)| name);
+        shown.flatten().chain(waiting).collect()
+    }
+
     fn names_of(&self, module_ids: Vec<String>) -> Vec<Name> {
         let name = |module_id: String| {
             let known = self.names.get(&module_id).cloned();
@@ -497,7 +574,9 @@ impl ModuleLifecycle {
                 .field("otherModule", FieldType::String)
                 .field("run", FieldType::Number)
                 .field("instanceId", FieldType::String)
-                .field("name", FieldType::Json),
+                .field("name", FieldType::Json)
+                .field("title", FieldType::Json)
+                .field("windowName", FieldType::String),
         );
         parts.store.register_interface(
             MODULES_INTERFACE,
@@ -511,6 +590,16 @@ impl ModuleLifecycle {
                 &parts.language,
                 limits.read,
             ),
+            state: Mutex::new(State {
+                language: parts.language.clone(),
+                switches: switches::load(conn)?,
+                names: names::load(conn)?,
+                titles: names::load_titles(conn)?,
+                first_window_names: names::load_window_names(conn)?,
+                window_names: window_names::load(conn)?,
+                authors: names::load_authors(conn)?,
+                ..State::default()
+            }),
             parts,
             runtime: OnceLock::new(),
             compile_line: Line::default(),
@@ -518,12 +607,6 @@ impl ModuleLifecycle {
             host_api: HOST_API_VERSION,
             switching: Mutex::new(()),
             reading_defaults: Mutex::new(()),
-            state: Mutex::new(State {
-                switches: switches::load(conn)?,
-                names: names::load(conn)?,
-                authors: names::load_authors(conn)?,
-                ..State::default()
-            }),
             changes: watch::Sender::new(()),
         });
         lifecycle.update(&mut lifecycle.lock());
@@ -590,17 +673,20 @@ impl ModuleLifecycle {
         package: InstalledPackage,
     ) -> Result<(), UpdateError> {
         let module_id = plugin.module_id.clone();
-        let (name, author) = {
+        let known = {
             let state = self.lock();
-            let author = state.authors.get(&module_id).cloned();
-            (state.names.get(&module_id).cloned(), author)
+            let author = state.authors.get(&module_id).cloned().unwrap_or_default();
+            let window_name = state.first_window_names.get(&module_id).cloned();
+            let names = (state.names.get(&module_id)).zip(state.titles.get(&module_id));
+            names.map(|(name, title)| (name.clone(), title.clone(), window_name, author))
         };
         let outcome = self
             .parts
             .tasks
             .block_on(self.try_to_replace(plugin, package));
-        if let (Err(_), Some(name)) = (&outcome, name) {
-            self.remember(&module_id, &name, author.as_deref().unwrap_or_default());
+        if let (Err(_), Some((name, title, window_name, author))) = (&outcome, known) {
+            self.remember(&module_id, &name, &title, window_name.as_ref(), &author);
+            self.publish(&mut self.lock());
         }
         outcome
     }
@@ -617,9 +703,10 @@ impl ModuleLifecycle {
             .read_and_compile(package.clone(), place, true)
             .await
             .map_err(UpdateError::DoesNotRun)?;
-        let old = {
+        let (old, old_window_names) = {
             let mut state = self.lock();
             state.on_trial = Some(module_id.clone());
+            let old_window_names = state.window_names.get(&module_id).cloned();
             let old = self.take_out(&mut state, &module_id);
             let latest = Placed {
                 position: state.order.len(),
@@ -628,7 +715,7 @@ impl ModuleLifecycle {
             };
             self.put_in(&mut state, latest);
             self.update(&mut state);
-            old
+            (old, old_window_names)
         };
         let started = self
             .until(|state| self.known_to_start(state, &module_id))
@@ -643,8 +730,13 @@ impl ModuleLifecycle {
             && let Some(old) = old
         {
             self.take_out(&mut state, &module_id);
+            match old_window_names {
+                Some(names) => state.window_names.insert(module_id.clone(), names),
+                None => state.window_names.remove(&module_id),
+            };
             self.put_in(&mut state, old);
         }
+        self.save_window_names(&state, &module_id);
         self.update(&mut state);
         outcome
     }
@@ -680,6 +772,7 @@ impl ModuleLifecycle {
                 module_storage::remove_all(conn, &id)?;
                 module_instances::forget_settings(conn, &id)?;
                 window_defaults::forget(conn, &id)?;
+                window_names::forget(conn, &id)?;
                 folders::delete_later(conn, &id)?;
             }
             Ok(())
@@ -691,6 +784,9 @@ impl ModuleLifecycle {
             return Err(RemoveError::Db(err.to_string()));
         }
         state.switches.remove(module_id);
+        if !keeps_data && state.window_names.remove(module_id).is_some() {
+            self.publish(&mut state);
+        }
         drop(state);
         self.forget_the_code_of_gone_plugins();
         Ok(())
@@ -934,6 +1030,123 @@ impl ModuleLifecycle {
             .collect()
     }
 
+    /// Gives a window a name, for the page of its module in it, and tells what it is called now.
+    pub fn name_window(&self, window_id: &str, name: &NewWindowName) -> Result<String, NameError> {
+        let mut state = self.lock();
+        let instance_id = state.instance_id(window_id);
+        self.give_name(&mut state, window_id, &instance_id, name)
+    }
+
+    /// The same for the logic of a module. In a singleton the name is for all windows.
+    pub(crate) fn name_own_window(
+        &self,
+        caller: &InstanceKey,
+        name: &NewWindowName,
+    ) -> Result<String, NameError> {
+        let mut state = self.lock();
+        // One that was stopped can still be at work.
+        let is_running = self.parts.modules.while_running(caller, |_| ()).is_some();
+        if !is_running {
+            return Err(NameError::NotRunning);
+        }
+        self.give_name(&mut state, &caller.id, &caller.id, name)
+    }
+
+    /// `id` is that of the window, or that of the module for all windows of a singleton.
+    fn give_name(
+        &self,
+        state: &mut State,
+        id: &str,
+        instance_id: &str,
+        name: &NewWindowName,
+    ) -> Result<String, NameError> {
+        let instance = state.instances.get_mut(instance_id);
+        let instance = instance.filter(|it| it.status == InstanceStatus::Running);
+        let instance = instance.ok_or(NameError::NotRunning)?;
+        let module_id = instance.module_id.clone();
+        let can_wait = matches!(name, NewWindowName::Text(_));
+        if !can_wait {
+            instance.forget_waiting(id);
+        }
+        match state.loads.get(&module_id) {
+            Some(Load::Ready(loaded)) if !loaded.is_headless() => {}
+            _ => return Err(NameError::NoWindow),
+        }
+        let given = state.window_names.get(&module_id);
+        let current = given.and_then(|names| names.by_id.get(id));
+        let name = window_names::choose(name, current, &state.taken_names(id, &module_id))?;
+        let is_current = *current.unwrap_or(&String::new()) == name;
+        let instance = state.instances.get_mut(instance_id).expect("it runs");
+        if is_current {
+            instance.forget_waiting(id);
+        } else if instance.waiting_names.is_empty() && instance.naming.take(1) {
+            self.put_name(state, &module_id, id, &name);
+        } else if can_wait {
+            instance.let_wait(id, &name);
+        } else {
+            return Err(NameError::Busy);
+        }
+        Ok(name)
+    }
+
+    fn put_name(&self, state: &mut State, module_id: &str, id: &str, name: &str) {
+        let Some(Load::Ready(loaded)) = state.loads.get(module_id) else {
+            return;
+        };
+        let names = state.window_names.entry(module_id.to_owned()).or_default();
+        names.of_singleton = loaded.is_singleton;
+        if name.is_empty() {
+            names.by_id.remove(id);
+        } else {
+            names.by_id.insert(id.to_owned(), name.to_owned());
+        }
+        self.save_window_names(state, module_id);
+        self.publish(state);
+    }
+
+    /// Gives the windows of an instance the names that have to wait, one every second.
+    async fn give_waiting_names(
+        &self,
+        instance_id: &str,
+        run: u32,
+        has_to_wait: &Notify,
+    ) -> Infallible {
+        loop {
+            match self.give_waiting_name(instance_id, run) {
+                Some(next_turn) => sleep_until(next_turn.into()).await,
+                None => has_to_wait.notified().await,
+            }
+        }
+    }
+
+    /// Gives the one that waits the longest when it is time for it. Tells when to come back, unless none
+    /// was waiting.
+    fn give_waiting_name(&self, instance_id: &str, run: u32) -> Option<Instant> {
+        let mut state = self.lock();
+        let instance = state.current(instance_id, run)?;
+        if instance.status != InstanceStatus::Running || instance.waiting_names.is_empty() {
+            return None;
+        }
+        let has_turn = instance.naming.take(1);
+        let next_turn = instance.naming.more_at();
+        if has_turn {
+            let (id, name) = instance.waiting_names.remove(0);
+            let module_id = instance.module_id.clone();
+            self.put_name(&mut state, &module_id, &id, &name);
+        }
+        Some(next_turn)
+    }
+
+    /// Not those of a version that is only tried. When the app ends before that one is recorded, the
+    /// version before it is back.
+    fn save_window_names(&self, state: &State, module_id: &str) {
+        if state.on_trial.as_deref() != Some(module_id)
+            && let Some(names) = state.window_names.get(module_id)
+        {
+            window_names::save(&self.parts.db_writer, module_id, names);
+        }
+    }
+
     /// Gets a message whenever a module started, stopped or changed in another way.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
@@ -1064,6 +1277,14 @@ impl ModuleLifecycle {
             self.parts.uis.allow(module_id, loaded.ui_files.clone());
         }
         let module_id = loaded.module_id.clone();
+        let names = state.window_names.get_mut(&module_id);
+        // A window that gave itself a name would keep it over that of the singleton, and the other way
+        // round nothing could take the name of the singleton off.
+        if let Some(names) = names.filter(|it| it.of_singleton != loaded.is_singleton) {
+            *names = WindowNames::default();
+            names.of_singleton = loaded.is_singleton;
+            self.save_window_names(state, &module_id);
+        }
         state.loads.insert(module_id, Load::Ready(loaded));
     }
 
@@ -1275,6 +1496,10 @@ impl ModuleLifecycle {
             .map(|window| window.id.as_str())
             .collect();
         state.instances.retain(|instance_id, instance| {
+            let module_id = &instance.module_id;
+            instance
+                .waiting_names
+                .retain(|(id, _)| id == module_id || window_ids.contains(id.as_str()));
             let has_place =
                 window_ids.contains(instance_id.as_str()) || *instance_id == instance.module_id;
             let stays = match instance.status {
@@ -1299,11 +1524,13 @@ impl ModuleLifecycle {
             let (settings, own_settings) = watch::channel(settings);
             let run = state.next_run();
             let module_id = loaded.module_id.clone();
+            let has_to_wait = Arc::new(Notify::new());
             let instance = self.parts.tasks.spawn(Arc::clone(self).run_instance(
                 instance_id.clone(),
                 run,
                 loaded,
                 own_settings,
+                Arc::clone(&has_to_wait),
             ));
             let handle = instance.abort_handle();
             state.instances.insert(
@@ -1313,6 +1540,9 @@ impl ModuleLifecycle {
                     status: InstanceStatus::Starting,
                     task: Task { run, handle },
                     settings,
+                    naming: Allowance::new(window_names::AT_ONCE, 1),
+                    waiting_names: Vec::new(),
+                    has_to_wait,
                 },
             );
         }
@@ -1342,7 +1572,7 @@ impl ModuleLifecycle {
     }
 
     async fn read_and_compile(
-        &self,
+        self: &Arc<Self>,
         package: InstalledPackage,
         place: Place,
         is_asked_for: bool,
@@ -1355,9 +1585,16 @@ impl ModuleLifecycle {
             ui_files,
             texts,
         } = self.reader.read(package).await?;
-        let author = manifest.author.trim();
-        self.remember(module_id.as_str(), manifest.name.by_language(), author);
+        let window_name = (manifest.ui.as_ref()).and_then(|ui| ui.window_name.as_ref());
+        self.remember(
+            module_id.as_str(),
+            manifest.name.by_language(),
+            manifest.window_title().by_language(),
+            window_name.map(Text::by_language),
+            manifest.author.trim(),
+        );
         let folders = Arc::clone(&self.parts.folders);
+        let lifecycle = Arc::downgrade(self);
         let host_functions = Arc::clone(&self.parts.host_functions);
         // On a busy computer a module can take too long that is fine at another moment. Nothing
         // shows that one without a window isn't there, so nobody would ask for it.
@@ -1378,6 +1615,7 @@ impl ModuleLifecycle {
                 move |linker| {
                     module_texts::link(linker, Arc::new(texts))?;
                     folders::link(linker, folders)?;
+                    window_names::link(linker, lifecycle)?;
                     host_functions(linker)
                 },
             )
@@ -1396,7 +1634,7 @@ impl ModuleLifecycle {
             ui_files,
             brings: descriptions,
             requires: requires(&manifest),
-            window_size: manifest.ui.map(|ui| WindowSize {
+            window_size: manifest.ui.as_ref().map(|ui| WindowSize {
                 width: ui.default_size.width,
                 height: ui.default_size.height,
             }),
@@ -1406,17 +1644,35 @@ impl ModuleLifecycle {
         })
     }
 
-    /// Keeps the name and the maker for when the module is gone, or isn't read again.
-    fn remember(&self, module_id: &str, name: &Name, author: &str) {
+    /// Keeps the name, both parts of the title of its windows and the maker for when the module is gone,
+    /// or isn't read again.
+    fn remember(
+        &self,
+        module_id: &str,
+        name: &Name,
+        title: &Name,
+        window_name: Option<&Name>,
+        author: &str,
+    ) {
         let mut state = self.lock();
         let known_author = state.authors.get(module_id).map(String::as_str);
-        if state.names.get(module_id) != Some(name) || known_author != Some(author) {
+        if state.names.get(module_id) != Some(name)
+            || state.titles.get(module_id) != Some(title)
+            || state.first_window_names.get(module_id) != window_name
+            || known_author != Some(author)
+        {
             state.names.insert(module_id.to_owned(), name.clone());
+            state.titles.insert(module_id.to_owned(), title.clone());
+            match window_name.cloned() {
+                Some(name) => state.first_window_names.insert(module_id.to_owned(), name),
+                None => state.first_window_names.remove(module_id),
+            };
             state
                 .authors
                 .insert(module_id.to_owned(), author.to_owned());
             self.publish_list(&mut state);
-            names::save(&self.parts.db_writer, module_id, name, author);
+            let writer = &self.parts.db_writer;
+            names::save(writer, module_id, name, title, window_name, author);
         }
     }
 
@@ -1427,6 +1683,7 @@ impl ModuleLifecycle {
         run: u32,
         loaded: Arc<Loaded>,
         settings: watch::Receiver<SettingValues>,
+        has_to_wait: Arc<Notify>,
     ) {
         let starting = loaded
             .module
@@ -1438,7 +1695,11 @@ impl ModuleLifecycle {
                 let Some(ended) = self.started(&instance_id, run, starting) else {
                     return;
                 };
-                ended.wait().await.as_ref().map_or(StopReason::Crashed, why)
+                let crash = tokio::select! {
+                    crash = ended.wait() => crash,
+                    never = self.give_waiting_names(&instance_id, run, &has_to_wait) => match never {},
+                };
+                crash.as_ref().map_or(StopReason::Crashed, why)
             }
             Ok(Err(CallError::Crashed(crash))) => why(&crash),
             Ok(Err(_)) => StopReason::Crashed,
@@ -1489,7 +1750,7 @@ impl ModuleLifecycle {
             .filter_map(|(module_id, load)| match load {
                 Load::Ready(loaded) if loaded.is_headless() => Some((
                     module_id.clone(),
-                    self.module_state(state, module_id, module_id),
+                    self.module_state(state, module_id, module_id, module_id),
                 )),
                 _ => None,
             })
@@ -1498,7 +1759,7 @@ impl ModuleLifecycle {
             let instance_id = state.instance_id(&window.id);
             shown.insert(
                 window.id.clone(),
-                self.module_state(state, &window.module_id, &instance_id),
+                self.module_state(state, &window.id, &window.module_id, &instance_id),
             );
         }
         for gone in state.published.keys().filter(|id| !shown.contains_key(*id)) {
@@ -1517,7 +1778,14 @@ impl ModuleLifecycle {
         self.changes.send_replace(());
     }
 
-    fn module_state(&self, state: &State, module_id: &str, instance_id: &str) -> ModuleState {
+    /// `id` is that of the window, or that of a module without one.
+    fn module_state(
+        &self,
+        state: &State,
+        id: &str,
+        module_id: &str,
+        instance_id: &str,
+    ) -> ModuleState {
         let (status, stop_reason) = self.status(state, module_id, instance_id);
         let available = status == ModuleStatus::Running;
         let instance = state.instances.get(instance_id).filter(|_| available);
@@ -1533,6 +1801,8 @@ impl ModuleLifecycle {
             run: instance.map(|instance| instance.task.run),
             instance_id: instance.map(|_| instance_id.to_owned()),
             name: state.names.get(module_id).filter(|_| has_name).cloned(),
+            title: state.titles.get(module_id).filter(|_| has_name).cloned(),
+            window_name: state.window_name(id, module_id).cloned(),
         }
     }
 
@@ -1633,6 +1903,7 @@ impl ModuleLifecycle {
             enabled,
             hidden,
             name: state.names.get(module_id).filter(|_| !built_in).cloned(),
+            title: state.titles.get(module_id).filter(|_| !built_in).cloned(),
             author: state
                 .authors
                 .get(module_id)
@@ -1753,6 +2024,7 @@ mod tests {
     use std::time::Instant;
 
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage};
+    use streamline_db::module_instances::ModuleInstance;
     use streamline_test_module::{PEER_GATE, PEER_WASM};
     use tempfile::TempDir;
     use tokio::sync::Semaphore;
@@ -1793,6 +2065,8 @@ mod tests {
         lifecycle: Arc<ModuleLifecycle>,
         /// Every permit lets one call through the gate.
         gate: Arc<Semaphore>,
+        /// Every permit turns one call away at the gate, which ends its module.
+        turned_away: Arc<Semaphore>,
         /// Has a permit for every call that came to the gate.
         at_gate: Arc<Semaphore>,
         tasks: tokio::runtime::Runtime,
@@ -1825,6 +2099,7 @@ mod tests {
                 .build()
                 .unwrap();
             let gate = Arc::new(Semaphore::new(0));
+            let turned_away = Arc::new(Semaphore::new(0));
             let at_gate = Arc::new(Semaphore::new(0));
             let database = folder.path().join("streamline.db");
             let writer = Writer::spawn(streamline_db::open(&database).unwrap());
@@ -1840,7 +2115,7 @@ mod tests {
                 db_writer: Arc::new(writer),
                 language: "en".to_owned(),
                 folders: Arc::new(Folders::new(folder.path().join("plugin-data"), |_| None)),
-                host_functions: peer_gate(&gate, &at_gate, waits_at_start),
+                host_functions: peer_gate(&gate, &turned_away, &at_gate, waits_at_start),
             };
             let conn = streamline_db::open(&database).unwrap();
             let lifecycle = ModuleLifecycle::with_limits(parts, &conn, limits).unwrap();
@@ -1851,6 +2126,7 @@ mod tests {
                 uis,
                 lifecycle,
                 gate,
+                turned_away,
                 at_gate,
                 tasks,
             }
@@ -1898,12 +2174,94 @@ mod tests {
         }
 
         fn follow(&self, windows: &[(&str, &str)]) {
-            let windows = windows.iter().map(|(id, module_id)| ModuleWindow {
+            let named: Vec<_> = windows.iter().map(|(id, it)| (*id, *it, "")).collect();
+            self.follow_named(&named);
+        }
+
+        /// The windows with the names that the user gave them.
+        fn follow_named(&self, windows: &[(&str, &str, &str)]) {
+            let windows = windows.iter().map(|(id, module_id, title)| ModuleWindow {
                 id: (*id).to_owned(),
                 module_id: (*module_id).to_owned(),
+                title: (*title).to_owned(),
                 settings_json: "{}".to_owned(),
             });
             self.lifecycle.follow(|| windows.collect());
+        }
+
+        /// As the page in the window does it.
+        fn name(&self, window_id: &str, name: &str) -> Result<String, NameError> {
+            let name = NewWindowName::Text(name.to_owned());
+            self.lifecycle.name_window(window_id, &name)
+        }
+
+        fn first_free(&self, window_id: &str, names: &[&str]) -> Result<String, NameError> {
+            let names = names.iter().map(|name| (*name).to_owned()).collect();
+            let name = NewWindowName::FirstFreeOf(names);
+            self.lifecycle.name_window(window_id, &name)
+        }
+
+        /// What the store says that the module calls the window.
+        fn window_name(&self, window_id: &str) -> Value {
+            self.entry(window_id, MODULE_INTERFACE).unwrap()["windowName"].clone()
+        }
+
+        fn until_named(&self, window_id: &str, name: &str) {
+            let deadline = Instant::now() + WAIT;
+            while self.window_name(window_id) != name {
+                assert!(
+                    Instant::now() < deadline,
+                    "{window_id} is {} and not {name}",
+                    self.window_name(window_id)
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Also when a name that waits has had its turn.
+        fn assert_that_it_stays_named(&self, window_id: &str, name: &str) {
+            thread::sleep(Duration::from_millis(1500));
+            assert_eq!(self.window_name(window_id), name);
+        }
+
+        /// What is kept for the next start, with all that was to be written by now.
+        fn assert_saved(&self, expected: &[(&str, &str)]) {
+            self.lifecycle.write(|_| Ok(())).unwrap();
+            let saved = window_names::load(&self.database()).unwrap();
+            let saved = saved.get(JINGLES).cloned().unwrap_or_default().by_id;
+            let expected = expected.iter();
+            let expected = expected.map(|(id, name)| ((*id).to_owned(), (*name).to_owned()));
+            assert_eq!(saved, expected.collect());
+        }
+
+        fn database(&self) -> Connection {
+            streamline_db::open(&self.folder.path().join("streamline.db")).unwrap()
+        }
+
+        /// Puts a layout with these windows of Jingles in the database.
+        fn save_layout(&self, window_ids: &[&str]) {
+            let conn = self.database();
+            let layout = streamline_db::layouts::Layout {
+                id: "main".to_owned(),
+                name: "Main".to_owned(),
+                is_active: true,
+                created_at: 0,
+                updated_at: 0,
+            };
+            let windows = window_ids.iter().map(|id| ModuleInstance {
+                id: (*id).to_owned(),
+                module_id: JINGLES.to_owned(),
+                title: String::new(),
+                x: 0.0,
+                y: 0.0,
+                width: 480.0,
+                height: 320.0,
+                z_index: 1,
+                minimized: false,
+                settings_json: "{}".to_owned(),
+            });
+            streamline_db::layouts::save(&conn, &layout).unwrap();
+            module_instances::replace(&conn, "main", &windows.collect::<Vec<_>>()).unwrap();
         }
 
         /// Jingles in these windows, once they run.
@@ -2069,18 +2427,27 @@ defaultSize = { width = 480, height = 320 }
 
     fn peer_gate(
         gate: &Arc<Semaphore>,
+        turned_away: &Arc<Semaphore>,
         at_gate: &Arc<Semaphore>,
         waits_at_start: bool,
     ) -> Arc<HostFunctions> {
-        let (gate, at_gate) = (Arc::clone(gate), Arc::clone(at_gate));
+        let [gate, turned_away, at_gate] = [gate, turned_away, at_gate].map(Arc::clone);
         Arc::new(move |linker| {
-            let (gate, at_gate) = (Arc::clone(&gate), Arc::clone(&at_gate));
+            let [gate, turned_away, at_gate] = [&gate, &turned_away, &at_gate].map(Arc::clone);
             let pass_gate = move || {
                 at_gate.add_permits(1);
-                let gate = Arc::clone(&gate);
+                let [gate, turned_away] = [&gate, &turned_away].map(Arc::clone);
                 async move {
-                    gate.acquire().await?.forget();
-                    wasmtime::Result::Ok(())
+                    tokio::select! {
+                        permit = gate.acquire() => {
+                            permit?.forget();
+                            wasmtime::Result::Ok(())
+                        }
+                        permit = turned_away.acquire() => {
+                            permit?.forget();
+                            Err(wasmtime::Error::msg("turned away at the gate"))
+                        }
+                    }
                 }
             };
             let pass_at_start = pass_gate.clone();
@@ -2216,6 +2583,425 @@ defaultSize = { width = 480, height = 320 }
         assert_eq!(author(&rig), "Alice Radio");
     }
 
+    /// A module whose windows have a title of their own.
+    fn player(window_name: &str) -> String {
+        let name = "name = { en = \"Jingles\", nl = \"Deuntjes\" }";
+        window_manifest("").replace("name = \"Jingles\"", name)
+            + "title = { en = \"Player\", nl = \"Speler\" }\n"
+            + window_name
+    }
+
+    #[test]
+    fn a_window_has_the_title_of_the_manifest_also_when_the_module_is_gone() {
+        let title = json!({"en": "Player", "nl": "Speler"});
+        let of_window = |rig: &Rig| rig.entry("a", MODULE_INTERFACE).unwrap()["title"].clone();
+        let rig = Rig::new();
+        rig.lifecycle
+            .installed([rig.package(&player(""), PEER_WASM)]);
+        rig.follow(&[("a", JINGLES)]);
+        rig.until("a", RUNNING);
+
+        assert_eq!(of_window(&rig), title);
+        assert_eq!(rig.listed()[JINGLES]["title"], title);
+        assert_eq!(rig.listed()[JINGLES]["name"]["en"], "Jingles");
+        rig.until_the_name_is_saved();
+
+        let rig = rig.restart();
+        rig.follow(&[("a", JINGLES)]);
+        rig.lifecycle.installed([]);
+
+        rig.until("a", stopped("notInstalled"));
+        assert_eq!(of_window(&rig), title);
+    }
+
+    #[test]
+    fn a_window_of_a_module_without_a_title_of_its_own_has_its_name() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+
+        let name = json!({"en": "Jingles"});
+        assert_eq!(rig.entry("a", MODULE_INTERFACE).unwrap()["title"], name);
+        assert_eq!(rig.listed()[JINGLES]["title"], name);
+    }
+
+    #[test]
+    fn a_page_names_its_window_over_the_name_in_the_manifest() {
+        let rig = Rig::new();
+        let manifest = player("windowName = \"Main\"\n");
+        rig.lifecycle.installed([rig.package(&manifest, PEER_WASM)]);
+        rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
+        rig.until("a", RUNNING);
+        rig.until("b", RUNNING);
+        assert_eq!([rig.window_name("a"), rig.window_name("b")], ["Main"; 2]);
+
+        assert_eq!(rig.name("a", "Wide"), Ok("Wide".to_owned()));
+        assert_eq!(
+            [rig.window_name("a"), rig.window_name("b")],
+            ["Wide", "Main"]
+        );
+
+        assert_eq!(rig.name("a", ""), Ok(String::new()));
+        assert_eq!(rig.window_name("a"), "Main");
+    }
+
+    #[test]
+    fn the_name_of_a_window_is_short_and_has_nothing_hidden() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        let long = "é".repeat(200);
+
+        for (name, shown) in [
+            ("  Wide \u{202e}\u{200b} ", "Wide"),
+            ("two\nlines", "two lines"),
+            (&long, &long[..200]),
+            ("\u{200b}", ""),
+        ] {
+            assert_eq!(rig.name("a", name), Ok(shown.to_owned()));
+        }
+        assert_eq!(rig.window_name("a"), Value::Null);
+        assert_eq!(
+            rig.first_free("a", &["", "\u{200b}", "Wide"]),
+            Ok("Wide".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_window_gets_the_first_name_that_no_other_one_shows() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a", "b", "c"]);
+        let letters = ["A", "B", "C", "D"];
+        rig.follow_named(&[
+            ("a", JINGLES, ""),
+            ("b", JINGLES, "Studio"),
+            ("c", JINGLES, ""),
+            ("user", JINGLES, "C"),
+            ("other", "com.alice.gone", "D"),
+        ]);
+
+        assert_eq!(rig.first_free("a", &letters), Ok("A".to_owned()));
+        assert_eq!(rig.first_free("b", &letters), Ok("B".to_owned()));
+        assert_eq!(
+            rig.first_free("c", &letters),
+            Ok("D".to_owned()),
+            "B is that of a window again once the user empties its name, and another module doesn't count"
+        );
+        assert_eq!(rig.first_free("c", &["A", "B"]), Err(NameError::AllTaken));
+        assert_eq!(rig.window_name("c"), "D", "it stays");
+    }
+
+    #[test]
+    fn only_a_window_whose_module_runs_gets_a_name() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        assert_eq!(rig.name("a", "Wide"), Ok("Wide".to_owned()));
+        assert_eq!(rig.name("gone", "Wide"), Err(NameError::NotRunning));
+
+        rig.tell("a", "trap").unwrap_err();
+        rig.until("a", stopped("crashed"));
+
+        assert_eq!(rig.name("a", "Other"), Err(NameError::NotRunning));
+        assert_eq!(
+            rig.window_name("a"),
+            "Wide",
+            "it tells which window crashed"
+        );
+    }
+
+    #[test]
+    fn a_window_has_its_name_at_once_after_a_restart_until_it_is_gone() {
+        let rig = Rig::new();
+        rig.save_layout(&["a", "b"]);
+        rig.run_jingles(&["a", "b"]);
+        rig.name("a", "Wide").unwrap();
+        rig.name("b", "Small").unwrap();
+        rig.assert_saved(&[("a", "Wide"), ("b", "Small")]);
+
+        let rig = rig.restart();
+        rig.follow(&[("a", JINGLES)]);
+        assert_eq!(rig.window_name("a"), "Wide");
+
+        // The user closed the other window.
+        rig.save_layout(&["a"]);
+        rig.assert_saved(&[("a", "Wide")]);
+    }
+
+    #[test]
+    fn a_plugin_that_is_removed_takes_the_names_of_its_windows_along_with_its_data() {
+        for (keeps_data, left) in [(true, json!("Wide")), (false, Value::Null)] {
+            let rig = Rig::new();
+            rig.save_layout(&["a"]);
+            rig.run_jingles(&["a"]);
+            rig.name("a", "Wide").unwrap();
+            rig.assert_saved(&[("a", "Wide")]);
+
+            rig.lifecycle.remove(JINGLES, keeps_data).unwrap();
+
+            rig.until("a", stopped("notInstalled"));
+            assert_eq!(rig.window_name("a"), left);
+            let saved: &[_] = if keeps_data { &[("a", "Wide")] } else { &[] };
+            rig.assert_saved(saved);
+        }
+    }
+
+    /// Tries another version that waits at its start, in the windows a and b. `meanwhile` runs once both
+    /// windows wait.
+    fn replace(rig: &Rig, manifest: &str, meanwhile: impl FnOnce()) -> Result<(), UpdateError> {
+        let package = rig.package(
+            &manifest.replace("version = \"1", "version = \"2"),
+            PEER_WASM,
+        );
+        let plugin = Plugin {
+            module_id: JINGLES.to_owned(),
+            version: package.version.clone(),
+            sha256: package.sha256.clone(),
+            package_file: "jingles.slplugin".to_owned(),
+            source: streamline_db::plugins::PluginSource::File,
+            installed_at: 0,
+        };
+        thread::scope(|scope| {
+            let replaced = scope.spawn(|| rig.lifecycle.replace(plugin, package));
+            rig.until_at_gate();
+            rig.until_at_gate();
+            // They can be there before the store says that the old version is gone.
+            rig.until("a", STARTING);
+            rig.until("b", STARTING);
+            meanwhile();
+            replaced.join().unwrap()
+        })
+    }
+
+    /// Runs the first version in the windows a and b, whose names b has one of.
+    fn before_the_update(manifest: &str) -> Rig {
+        let rig = Rig::in_folder(tempfile::tempdir().unwrap(), TIME_LIMITS, true);
+        rig.save_layout(&["a", "b"]);
+        rig.lifecycle.installed([rig.package(manifest, PEER_WASM)]);
+        rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
+        let is_singleton = manifest.contains("singleton = true");
+        for _ in 0..if is_singleton { 1 } else { 2 } {
+            rig.gate.add_permits(1);
+            rig.until_at_gate();
+        }
+        rig.until("a", RUNNING);
+        rig.until("b", RUNNING);
+        rig.name("b", "Old").unwrap();
+        rig
+    }
+
+    /// The window in which the new version runs, while it waits in the other one.
+    fn let_one_start(rig: &Rig) -> &'static str {
+        rig.gate.add_permits(1);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let running = ["a", "b"]
+                .into_iter()
+                .find(|it| rig.state(it).is_some_and(|(status, _)| status == "running"));
+            if let Some(window_id) = running {
+                return window_id;
+            }
+            assert!(Instant::now() < deadline, "none of them starts");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_update_that_does_not_start_gives_the_names_of_the_windows_back() {
+        for is_singleton_before in [false, true] {
+            let mut manifest = player("windowName = \"Main\"\n");
+            if is_singleton_before {
+                manifest = format!("singleton = true\n{manifest}");
+            }
+            let rig = before_the_update(&manifest);
+            rig.assert_saved(&[("b", "Old")]);
+
+            let update = player("windowName = \"Wide\"\n").replace("Player", "Radio");
+            let refused = replace(&rig, &update, || {
+                let window_id = let_one_start(&rig);
+                let named = rig.name(window_id, "Headphones");
+                assert_eq!(named, Ok("Headphones".to_owned()));
+                // The app can stop half-way, and then the old version is there again.
+                rig.assert_saved(&[("b", "Old")]);
+                rig.turned_away.add_permits(1);
+            });
+
+            assert!(matches!(
+                refused,
+                Err(UpdateError::DoesNotRun(StopReason::Crashed))
+            ));
+            assert_eq!(rig.window_name("a"), "Main");
+            assert_eq!(rig.window_name("b"), "Old");
+            rig.gate.add_permits(2);
+            rig.until("a", RUNNING);
+            let title = &rig.entry("a", MODULE_INTERFACE).unwrap()["title"];
+            assert_eq!(*title, json!({"en": "Player", "nl": "Speler"}));
+            rig.assert_saved(&[("b", "Old")]);
+        }
+    }
+
+    #[test]
+    fn an_update_that_starts_keeps_the_names_of_the_windows_until_it_gives_others() {
+        let rig = before_the_update(&player("windowName = \"Main\"\n"));
+
+        let update = player("windowName = \"Wide\"\n");
+        let window_id = std::cell::Cell::new("");
+        let replaced = replace(&rig, &update, || {
+            window_id.set(let_one_start(&rig));
+            rig.name(window_id.get(), "Headphones").unwrap();
+            rig.gate.add_permits(1);
+        });
+
+        replaced.unwrap();
+        assert_eq!(rig.window_name(window_id.get()), "Headphones");
+        if window_id.get() == "a" {
+            assert_eq!(rig.window_name("b"), "Old");
+            rig.assert_saved(&[("a", "Headphones"), ("b", "Old")]);
+        } else {
+            assert_eq!(rig.window_name("a"), "Wide");
+            rig.assert_saved(&[("b", "Headphones")]);
+        }
+        rig.name(window_id.get(), "").unwrap();
+        assert_eq!(rig.window_name(window_id.get()), "Wide");
+    }
+
+    #[test]
+    fn a_window_has_the_name_in_the_manifest_also_while_its_module_is_not_there() {
+        let named = || player("windowName = { en = \"Main\", nl = \"Hoofd\" }\n");
+        let rig = Rig::new();
+        rig.lifecycle.installed([rig.package(&named(), PEER_WASM)]);
+        rig.follow(&[("a", JINGLES)]);
+        rig.until("a", RUNNING);
+        rig.until_the_name_is_saved();
+
+        let rig = rig.restart();
+        rig.follow(&[("a", JINGLES)]);
+        assert_eq!(rig.window_name("a"), "Main", "before its package is read");
+        rig.lifecycle.installed([]);
+        assert_eq!(rig.window_name("a"), "Main", "it is not installed");
+
+        let broken = rig.package(&named(), b"no logic");
+        rig.lifecycle.installed([broken]);
+        rig.until("a", stopped("failed"));
+        assert_eq!(rig.window_name("a"), "Main", "it does not load");
+
+        rig.lifecycle.remove(JINGLES, true).unwrap();
+        assert_eq!(rig.window_name("a"), "Main", "it was removed");
+        rig.lifecycle
+            .installed([rig.package(&player(""), PEER_WASM)]);
+        rig.until("a", RUNNING);
+        assert_eq!(rig.window_name("a"), Value::Null, "it has none any more");
+
+        rig.assert_saved(&[]);
+        let rig = rig.restart();
+        rig.follow(&[("a", JINGLES)]);
+        assert_eq!(rig.window_name("a"), Value::Null);
+    }
+
+    #[test]
+    fn a_singleton_does_not_keep_the_names_that_each_window_had_before_it_was_one() {
+        let singleton = format!("singleton = true\n{}", player("windowName = \"Main\"\n"));
+        for restarts in [false, true] {
+            let mut rig = Rig::new();
+            rig.save_layout(&["a"]);
+            rig.run_jingles(&["a"]);
+            rig.name("a", "Wide").unwrap();
+            if restarts {
+                rig.assert_saved(&[("a", "Wide")]);
+                rig = rig.restart();
+                rig.follow(&[("a", JINGLES)]);
+            }
+
+            rig.lifecycle
+                .installed([rig.package(&singleton, PEER_WASM)]);
+
+            rig.until_named("a", "Main");
+            rig.assert_saved(&[]);
+            rig.until("a", RUNNING);
+            rig.name("a", "Small").unwrap();
+            rig.assert_saved(&[("a", "Small")]);
+            let rig = rig.restart();
+            rig.follow(&[("a", JINGLES)]);
+            rig.lifecycle
+                .installed([rig.package(&singleton, PEER_WASM)]);
+            rig.until("a", RUNNING);
+            assert_eq!(rig.window_name("a"), "Small", "it is the same kind again");
+        }
+    }
+
+    /// Gives a window more names than it may have at once, the last one `name`.
+    fn hurry(rig: &Rig, window_id: &str, name: &str) {
+        for number in 0..30 {
+            let other = format!("{number}");
+            assert_eq!(rig.name(window_id, &other), Ok(other.clone()));
+        }
+        assert_eq!(rig.name(window_id, name), Ok(name.to_owned()));
+        assert_ne!(rig.window_name(window_id), name, "it has to wait");
+    }
+
+    #[test]
+    fn the_last_of_many_names_always_gets_there() {
+        let rig = Rig::new();
+        rig.save_layout(&["a", "b"]);
+        rig.run_jingles(&["a", "b"]);
+
+        hurry(&rig, "a", "Last");
+
+        assert_eq!(rig.name("b", "Other"), Ok("Other".to_owned()));
+        assert_eq!(
+            rig.window_name("b"),
+            "Other",
+            "each window has its own pace"
+        );
+        rig.until_named("a", "Last");
+        rig.assert_saved(&[("a", "Last"), ("b", "Other")]);
+        rig.assert_that_it_stays_named("a", "Last");
+    }
+
+    #[test]
+    fn a_name_that_waits_goes_for_the_next_one() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a", "b"]);
+        hurry(&rig, "a", "Last");
+        let shown = rig.window_name("a").as_str().unwrap().to_owned();
+
+        let other = rig.first_free("b", &["Last", "B"]);
+        assert_eq!(other, Ok("B".to_owned()), "window a is going to be Last");
+        assert_eq!(rig.first_free("a", &["A", "B"]), Err(NameError::Busy));
+        rig.assert_that_it_stays_named("a", &shown);
+        assert_eq!(rig.first_free("a", &["A", "B"]), Ok("A".to_owned()));
+
+        assert_eq!(rig.name("a", "Last"), Ok("Last".to_owned()));
+        assert_eq!(rig.window_name("a"), "A", "it has to wait");
+        assert_eq!(rig.name("a", "A"), Ok("A".to_owned()), "it has that one");
+        rig.assert_that_it_stays_named("a", "A");
+    }
+
+    #[test]
+    fn a_name_that_waits_goes_with_the_module_or_the_window() {
+        let rig = Rig::new();
+        rig.run_jingles(&["a"]);
+        hurry(&rig, "a", "Last");
+        let shown = rig.window_name("a").as_str().unwrap().to_owned();
+        rig.tell("a", "trap").unwrap_err();
+        rig.until("a", stopped("crashed"));
+        rig.lifecycle.load_again("a");
+        rig.until("a", RUNNING);
+        rig.assert_that_it_stays_named("a", &shown);
+
+        let rig = Rig::new();
+        let singleton = format!("singleton = true\n{}", player(""));
+        rig.lifecycle
+            .installed([rig.package(&singleton, PEER_WASM)]);
+        rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
+        rig.until("a", RUNNING);
+        hurry(&rig, "a", "Last");
+        let shown = rig.window_name("a").as_str().unwrap().to_owned();
+        assert_eq!(rig.name("b", "Other"), Ok("Other".to_owned()));
+        rig.follow(&[("b", JINGLES)]);
+        rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
+
+        rig.until_named("b", "Other");
+        rig.assert_that_it_stays_named("a", &shown);
+    }
+
     #[test]
     fn a_crash_stops_one_instance_until_it_is_loaded_again() {
         let rig = Rig::new();
@@ -2337,11 +3123,14 @@ defaultSize = { width = 480, height = 320 }
         rig.until_at_gate();
         rig.until("a", stopped("hung"));
 
-        rig.lifecycle.load_again("a");
-        rig.until_at_gate();
-        rig.gate.add_permits(1);
-
-        rig.until("a", RUNNING);
+        // A busy computer can take longer than this limit, and that is no part of the test.
+        rig.gate.add_permits(Semaphore::MAX_PERMITS);
+        let deadline = Instant::now() + WAIT;
+        while rig.state("a") != Some(("running".to_owned(), None)) {
+            assert!(Instant::now() < deadline, "it doesn't start any more");
+            rig.lifecycle.load_again("a");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -2616,14 +3405,14 @@ defaultSize = { width = 480, height = 320 }
         rig.until_listed(JINGLES, "running", &Value::Null);
         let deck = |enabled, status| {
             json!({
-                "builtIn": true, "enabled": enabled, "hidden": false, "name": null,
+                "builtIn": true, "enabled": enabled, "hidden": false, "name": null, "title": null,
                 "author": null, "version": null, "sha256": null, "hasWindows": true, "status": status,
                 "stop": null, "windowSize": {"width": 480, "height": 208}
             })
         };
         let jingles = |hidden| {
             json!({
-                "builtIn": false, "enabled": true, "hidden": hidden, "name": {"en": "Jingles"},
+                "builtIn": false, "enabled": true, "hidden": hidden, "name": {"en": "Jingles"}, "title": {"en": "Jingles"},
                 "author": "Alice", "version": "1.0.0", "sha256": sha256, "hasWindows": true,
                 "status": "running", "stop": null,
                 "windowSize": {"width": 480, "height": 320}

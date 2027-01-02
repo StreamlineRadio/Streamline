@@ -725,7 +725,7 @@ fn new_id() -> String {
 
 /// What the user sees of a title, without the spaces around it, up to the last whole character that
 /// fits. One such as an emoji of a family is several to the computer.
-fn clean_title(title: &str) -> String {
+pub fn clean_title(title: &str) -> String {
     let mut length = 0;
     let cut: String = without_hidden_characters(title)
         .trim()

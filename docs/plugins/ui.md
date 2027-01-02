@@ -166,6 +166,30 @@ A later version of the host API can have more kinds, also within the same major 
 
 The next messages wait until your listener returns. A listener that takes long only slows down its own subscription. When it throws, the error goes to the console and the rest goes on. A subscription that is refused, for example because the manifest doesn't require the interface, says so in the console.
 
+## The name of your window
+
+The title of a window has [two parts](./manifest.md#the-title-of-a-window), such as "Player: Headphones". The first one is in the manifest. Your page can give the second one:
+
+```js
+await hostApi.windowName.set(device.name);
+```
+
+It shows until the user gives the window a name of their own, and it is back once they empty that. Call it again whenever the name changes. An empty text takes it off, and then the window has the `windowName` of the manifest again.
+
+`setFirstFree` gives the window the first name that no other window of your module in the layout has:
+
+```js
+const letter = await hostApi.windowName.setFirstFree(['A', 'B', 'C', 'D']);
+```
+
+It gives the name, or `null` when the others have them all. A window that has one of them already keeps it, so you can do this in `mount`.
+
+Give the name in [the language of the user](#languages). It is shown on one line, as text. Over 100 characters it is cut off, and characters that nobody sees are left out.
+
+A window gets 10 names at once, and one more every second after that. When you `set` more, only the last one waits, and the window has it within a second or so. `setFirstFree` doesn't wait. It rejects with a `HostError` of the kind `busy`, and a name that waited is gone then.
+
+Use this when your module has no logic, or when only the page knows the name. [Logic](./rust-sdk.md#the-name-of-your-window) can do the same. Streamline keeps the last name that either of them gave. In a singleton the logic names all windows and the page only its own, which wins there.
+
 ## Messages
 
 ```js
@@ -198,7 +222,7 @@ if (isSure) deleteSong();
 
 It gives `true` for the button `confirm`. It gives `false` for `cancel`, the X and Escape. The button `cancel` has the focus. `destructive` makes the other one red. Use it when something goes away.
 
-The texts show as they are, never as HTML, so give them in [the language of the user](#languages). Only `text` can have line breaks. The name of your module is always in front of the title, and you can leave the title out.
+The texts show as they are, never as HTML, so give them in [the language of the user](#languages). Only `text` can have line breaks. The first part of [the title of your window](./manifest.md#the-title-of-a-window) is always in front of the title, and you can leave the title out.
 
 Streamline leaves out characters that nobody sees, such as those that turn the direction of the text. A song title can have them. When nothing is left of a text, `ask` rejects with `wrongPayload`.
 

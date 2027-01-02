@@ -664,6 +664,7 @@ mod tests {
                     .map(|(id, module_id)| ModuleWindow {
                         id: (*id).to_owned(),
                         module_id: (*module_id).to_owned(),
+                        title: String::new(),
                         settings_json: "{}".to_owned(),
                     })
                     .collect(),
@@ -880,6 +881,7 @@ mod tests {
         rig.windows.push(ModuleWindow {
             id: "b".to_owned(),
             module_id: CLOCK.to_owned(),
+            title: String::new(),
             settings_json: "{}".to_owned(),
         });
 
@@ -927,6 +929,7 @@ mod tests {
         let window = ModuleWindow {
             id: "a".to_owned(),
             module_id: JINGLES.to_owned(),
+            title: String::new(),
             settings_json: "{}".to_owned(),
         };
 
@@ -1324,6 +1327,7 @@ mod tests {
         let window = ModuleWindow {
             id: "a".to_owned(),
             module_id: JINGLES.to_owned(),
+            title: String::new(),
             settings_json: "{}".to_owned(),
         };
         page_watch.tick(Seen {

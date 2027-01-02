@@ -18,6 +18,7 @@ pub mod device_list;
 pub mod device_watch;
 mod drift;
 pub mod ducker;
+pub mod encoder_input;
 pub mod engine;
 pub mod eq;
 pub mod fade;

@@ -5,7 +5,7 @@ import type { HostStore } from '../lib/store.svelte';
 export const ENCODERS_MODULE_ID = 'streamline.encoders';
 const STATUS_INTERFACE = 'streamline:encoder@1';
 const METERS_INTERFACE = 'streamline:meters@1';
-/** The master, which every encoder takes in Inc 1. */
+/** The meter of the master. */
 const MASTER_METER = 'master';
 
 type LiveCounts =

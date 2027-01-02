@@ -17,7 +17,7 @@ use streamline_core::autoconnect::Plugins;
 use streamline_core::health::Health;
 use streamline_core::layouts::{DECK_MODULE_ID, ModuleInstance};
 use streamline_core::onair::OnAir;
-use streamline_core::routing::Routing;
+use streamline_core::routing::{Endpoint, Routing};
 use streamline_core::secrets::{Keychain, KeychainError, Secrets, StreamServer};
 use streamline_core::settings::AudioHost;
 use streamline_core::store::{Store, StoreMessage};
@@ -32,7 +32,7 @@ use tokio::sync::{oneshot, watch};
 use crate::audio::{self, RunningEngine};
 use crate::encoders::{
     EncoderError, Encoders, EnteredPassword, STATUS_INTERFACE, StreamConfig, StreamFormat,
-    password_ref,
+    password_ref, started_with_password,
 };
 
 /// The user `source` with the password `hackme`.
@@ -85,7 +85,7 @@ pub fn routing_with<'a>(
         })
         .collect();
     let mut routing = Routing::default();
-    routing.settle(&windows, plugins);
+    routing.settle(&windows, plugins, &[]);
     routing
 }
 
@@ -271,15 +271,22 @@ impl Host {
         self.begin(config, None).map(drop)
     }
 
-    /// What `start_and_wait` of the encoders does before it waits for the stream to have its
-    /// password.
+    /// Starts the encoder, and doesn't wait for the stream to have its password.
     pub fn begin(
         &self,
         config: StreamConfig,
         entered_password: Option<&str>,
     ) -> Result<oneshot::Receiver<bool>, EncoderError> {
-        let _entered = self.runtime.enter();
         let entered = entered_password.map(|password| entered(config.port, password, false));
+        self.start_with(config, entered)
+    }
+
+    fn start_with(
+        &self,
+        config: StreamConfig,
+        entered: Option<EnteredPassword>,
+    ) -> Result<oneshot::Receiver<bool>, EncoderError> {
+        let _entered = self.runtime.enter();
         self.encoders.start(config, entered)
     }
 
@@ -306,15 +313,13 @@ impl Host {
         config: StreamConfig,
         entered: Option<EnteredPassword>,
     ) -> Result<Value, Value> {
-        let answer = self.runtime.block_on(async {
-            tokio::time::timeout(
-                ANSWER_TIMEOUT,
-                self.encoders.start_and_wait(config, entered),
-            )
-            .await
+        let started = self.start_with(config, entered).and_then(|has_password| {
+            let answer = self.runtime.block_on(async {
+                tokio::time::timeout(ANSWER_TIMEOUT, started_with_password(has_password)).await
+            });
+            answer.expect("the start answers in time")
         });
-        answer
-            .expect("the start answers in time")
+        started
             .map(Value::from)
             .map_err(|err| serde_json::to_value(err).unwrap())
     }
@@ -367,10 +372,12 @@ pub fn entered(port: u16, password: &str, remember: bool) -> EnteredPassword {
 pub fn config(port: u16, mount: &str) -> StreamConfig {
     StreamConfig {
         encoder_id: "main".to_owned(),
+        name: String::new(),
         format: StreamFormat::Mp3,
         bitrate_kbps: 128,
         sample_rate: 44_100,
         channels: 2,
+        input: Endpoint::master(),
         host: "127.0.0.1".to_owned(),
         port,
         tls: false,

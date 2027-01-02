@@ -228,7 +228,7 @@ mod tests {
     use tauri::{WebviewWindow, WebviewWindowBuilder};
     use tempfile::TempDir;
 
-    use super::EncoderConfigs;
+    use crate::encoder_configs::tests::saved_encoders;
     use crate::ipc::WEBVIEW_ORIGIN;
 
     fn server() -> StreamServer {
@@ -281,10 +281,7 @@ mod tests {
     ) -> (Arc<Secrets>, WebviewWindow<MockRuntime>, Arc<Store>) {
         let db_path = dir.path().join("streamline.db");
         let db_writer = Arc::new(Writer::spawn(streamline_db::open(&db_path).unwrap()));
-        let configs = EncoderConfigs::new(
-            Arc::clone(&db_writer),
-            streamline_db::open(&db_path).unwrap(),
-        );
+        let configs = saved_encoders(&db_writer, &db_path);
         let store = Arc::new(Store::new(1));
         let settings = Arc::new(
             Settings::open(

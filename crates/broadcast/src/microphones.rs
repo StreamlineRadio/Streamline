@@ -749,7 +749,7 @@ mod tests {
         let outputs = Box::new(devices.clone());
         let engine = audio::start_with(outputs, find, &store, toasts, Arc::default());
         Studio {
-            stream: engine.add_tap(TAP).unwrap(),
+            stream: engine.add_master_tap(TAP).unwrap(),
             engine,
             devices,
             is_denied,

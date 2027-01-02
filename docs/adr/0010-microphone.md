@@ -25,11 +25,12 @@ Each Microphone window of the layout is a microphone with a device of its own. A
 | `out`     | the microphone after the button                         | the master             |
 | `monitor` | the microphone before the button, with `selfMonitor` on | the monitor            |
 
-Both are connections in the routing of the layout, so the user can lead them elsewhere. There is one limit to that: `monitor` has sound before the button is down, and no such sound ever gets to the master. This holds for every routing, for every way from one to the next, and with an engine that stalls (`crates/broadcast/src/wiring.rs`):
+Both are connections in the routing of the layout, so the user can lead them elsewhere. There is one limit to that: `monitor` has sound before the button is down, and no such sound ever gets on air. On air is the master, and whatever an encoder has as its own input (#239). This holds for every routing, for every way from one to the next, and with an engine that stalls (`crates/broadcast/src/wiring.rs`):
 
-- A connection from `monitor` that leads to the master, over whatever nodes and buses, is silent.
-- A node that this sound went into, straight or through others, counts as full of it for as long as it is there, also when the connection or the microphone is long gone. A delay holds on to it for seconds. When such a node gets led to the master, it starts over empty.
-- When a new connection would lead that sound to the master over an old one that still fades out, it waits until that one is gone. If the engine stalls and nothing fades out, the monitor starts over empty too.
+- A connection from `monitor` that leads on air, over whatever nodes and buses, is silent.
+- An encoder can't have `monitor` itself as its input, and neither the monitor of the app.
+- A node that this sound went into, straight or through others, counts as full of it for as long as it is there, also when the connection or the microphone is long gone. A delay holds on to it for seconds. When such a node gets led on air, or an encoder takes it as its input, it starts over empty.
+- When a new connection would lead that sound on air over an old one that still fades out, it waits until that one is gone. An encoder that gets such an input hears the master until then. If the engine stalls and nothing fades out, the monitor starts over empty too.
 
 A new microphone starts off air. One that loses its device goes off air after a second at most, so it never comes back on air by itself. Whether it is on air isn't stored.
 
@@ -74,7 +75,7 @@ In a release build a microphone at 48 kHz costs 13 µs for each block of 5333 µ
 ## Consequences
 
 - Threads: at most one for each audio host that has something to do for a microphone, and one more for a host that is asked for its default device.
-- An encoder that gets something else than the master (#239) needs the same rule for `monitor`.
+- The DJ doesn't hear himself through a node that an encoder has as its input, just as he doesn't through the master. A connection from `monitor` to the app's monitor still works.
 - The fades of a change take a block longer than before, so that the limiter of the monitor is empty when they are over.
 - A new kind of node that holds sound falls under the rule by itself. A bus that holds some doesn't: it has to be empty when the fades are over, and start over when the engine stalls, as the monitor does.
 

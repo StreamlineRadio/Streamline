@@ -152,6 +152,7 @@
 			bitrateKbps,
 			sampleRate,
 			channels,
+			input: initial?.input,
 			host: serverHost.trim(),
 			// The host reads the port as 16 bits and can't name the field of a number past that, so it
 			// gets 0, which it refuses at the port field.

@@ -12,6 +12,7 @@ use streamline_audio::buses::{Buses, MAX_NAMED_BUSES};
 use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_B};
 use streamline_audio::delay::{DelayHandle, MOST_FEEDBACK};
 use streamline_audio::ducker::{DuckerHandle, SIDECHAIN};
+use streamline_audio::encoder_input::{EncoderInputHandle, MASTER, OWN};
 use streamline_audio::engine::MAX_OUTPUT_SINKS;
 use streamline_audio::eq::{Band, EqHandle};
 use streamline_audio::fade::FadeHandle;
@@ -21,6 +22,7 @@ use streamline_audio::master::{MasterHandle, add_master_bus};
 use streamline_audio::parameter::ParameterHandle;
 use streamline_audio::pipe::{DEFAULT_STOCK, InputPipe, OutputFormat, OutputPipe, Pipes};
 use streamline_audio::scheduler::{QUEUE_CAPACITY, Scheduler, timeline};
+use streamline_audio::tap::tap_ring;
 use streamline_audio::utility::{Bus, GainHandle, add_meter};
 use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
@@ -143,6 +145,29 @@ fn largest_layout_time() -> Duration {
                 eq.set_gain_db(band, if block % 2 == 0 { -0.1 } else { 0.0 });
             }
         }
+    })
+}
+
+/// Four players into all the named buses, with an encoder on each of those, or all on the master.
+fn encoders_time(have_own_input: bool) -> Duration {
+    let inputs: Vec<EncoderInputHandle> = (0..MAX_NAMED_BUSES)
+        .map(|_| EncoderInputHandle::from_start())
+        .collect();
+    let taps: Vec<_> = inputs.iter().map(|_| tap_ring(1)).collect();
+    players_time(|builder| {
+        let (targets, master) = add_buses(builder, MAX_NAMED_BUSES);
+        let buses = &targets[targets.len() - MAX_NAMED_BUSES..];
+        for ((input, (tap, _)), bus) in inputs.iter().zip(&taps).zip(buses) {
+            if have_own_input {
+                let node = builder.add(input.to_own());
+                builder.connect_to_input(master, node, MASTER);
+                builder.connect_to_input(*bus, node, OWN);
+                builder.tap(node, tap);
+            } else {
+                builder.tap(master, tap);
+            }
+        }
+        (targets, master)
     })
 }
 
@@ -463,6 +488,14 @@ fn main() {
         (
             "4 players into those and all the named buses, which go to both",
             players_time(|builder| add_buses(builder, MAX_NAMED_BUSES)),
+        ),
+        (
+            "the same with 8 encoders on the master",
+            encoders_time(false),
+        ),
+        (
+            "the same with those on a named bus each",
+            encoders_time(true),
         ),
         (
             "4 players and the largest layout there can be",

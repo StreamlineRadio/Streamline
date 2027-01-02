@@ -9,9 +9,13 @@
 //! volume. When several Local Outputs on one device play the same, that goes there once, at the sum
 //! of their volumes.
 //!
-//! What the DJ hears of a microphone (`SELF_MONITOR`) is there before push-to-talk, so it never gets to
-//! the master, whatever the routing says, also not while that changes, and not out of a node that still
-//! holds it.
+//! An encoder that hears the master has a tap on that. One that hears something else has a node of its
+//! own (see `EncoderInput`), which is the end of a connection like any other. When what the user chose
+//! for it isn't there it hears the master, until that is there again.
+//!
+//! What the DJ hears of a microphone (`SELF_MONITOR`) is there before push-to-talk, so it never gets on
+//! air: not to the master and not to an encoder, whatever the routing says, also not while that changes,
+//! and not out of a node that still holds it.
 
 use std::mem;
 use std::sync::Arc;
@@ -19,13 +23,16 @@ use std::time::{Duration, Instant};
 
 use streamline_audio::buses::{Buses, MAX_NAMED_BUSES};
 use streamline_audio::ducker;
+use streamline_audio::encoder_input::{self, EncoderInputHandle};
 use streamline_audio::fade::{FadeHandle, FadesHandle};
 use streamline_audio::graph::{self, Graph, GraphBuilder};
 use streamline_audio::parameter::ParameterHandle;
 use streamline_audio::tap::TapHandle;
 use streamline_core::routing::{
-    Edge, Endpoint, HostNode, NodeId, OUT, Routing, SELF_MONITOR, TargetKind, find_loop, leads_to,
+    Edge, Endpoint, HostNode, IN, NodeId, OUT, Origin, Routing, SELF_MONITOR, TargetKind,
+    find_loop, leads_to,
 };
+use tokio::sync::watch;
 
 use crate::audio::EnginePlayer;
 use crate::microphone::{EngineMicrophone, MicrophoneNodes};
@@ -48,7 +55,7 @@ pub(crate) struct Wiring {
     /// holds on to it for seconds, also when the microphone is gone.
     with_self_monitor: Vec<NodeId>,
     connections: Vec<Connection>,
-    taps: Vec<(u64, TapHandle)>,
+    encoders: Vec<Encoder>,
     /// What goes into each Local Output, by its window.
     outputs: Vec<(String, Vec<Endpoint>)>,
     devices: Vec<PlayingDevice>,
@@ -57,6 +64,44 @@ pub(crate) struct Wiring {
     leaving: Vec<NodeId>,
     /// Of the newest graph.
     fades: Option<FadesHandle>,
+    /// What the last change asked for.
+    routing: Routing,
+    /// Whether that change still has to finish.
+    is_changing: bool,
+}
+
+/// An encoder, by the id of the tap that it reads.
+struct Encoder {
+    tap_id: u64,
+    tap: TapHandle,
+    /// What the user chose.
+    chosen: Endpoint,
+    /// `None` for one that hears the master.
+    own_input: Option<OwnInput>,
+    heard: watch::Sender<Heard>,
+}
+
+struct OwnInput {
+    handle: EncoderInputHandle,
+    /// Whether it goes back to the master. What it heard stays connected until that is over.
+    leaves: bool,
+}
+
+/// What an encoder hears.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heard {
+    pub input: Endpoint,
+    /// Whether that is the master because what the user chose isn't there.
+    pub has_fallen_back: bool,
+}
+
+impl Heard {
+    pub(crate) fn chosen(input: Endpoint) -> Self {
+        Self {
+            input,
+            has_fallen_back: false,
+        }
+    }
 }
 
 /// An open device, and the Local Outputs that play on it.
@@ -96,9 +141,9 @@ struct Wanted<'a> {
     players: &'a [EnginePlayer],
     microphones: &'a [Arc<EngineMicrophone>],
     routing: &'a Routing,
-    /// The connections that can be played. Those of a module that isn't running are silent, and so
-    /// are those of a port that the engine doesn't know.
-    edges: Vec<&'a Edge>,
+    /// The connections that can be played, also those to the encoders. Those of a module that isn't
+    /// running are silent, and so are those of a port that the engine doesn't know.
+    edges: Vec<Edge>,
     /// The nodes that are here as another kind of node, or with a sound that must not go on. They
     /// leave before the new ones come.
     replaced: Vec<NodeId>,
@@ -109,19 +154,22 @@ impl<'a> Wanted<'a> {
         players: &'a [EnginePlayer],
         microphones: &'a [Arc<EngineMicrophone>],
         routing: &'a Routing,
+        encoders: &[Encoder],
         replaced: Vec<NodeId>,
     ) -> Self {
-        let plays = |edge: &Edge| {
-            players.iter().any(|player| player.has_output(&edge.from))
-                || microphones.iter().any(|it| it.has_output(&edge.from))
+        let has_output = |port: &Endpoint| {
+            routing.has_output(port)
+                || players.iter().any(|player| player.has_output(port))
+                || microphones.iter().any(|it| it.has_output(port))
         };
-        let edges = routing.edges.iter().filter(|edge| {
-            routing.input_kind(&edge.to) == Some(edge.target_kind)
-                && (routing.has_output(&edge.from) || plays(edge))
-        });
-        let mut edges: Vec<&Edge> = edges.collect();
-        let all_edges = edges.clone();
-        edges.retain(|edge| !puts_self_monitor_on_air(edge, &all_edges));
+        let edges = routing.edges.iter();
+        let edges = edges.filter(|edge| routing.input_kind(&edge.to) == Some(edge.target_kind));
+        let to_encoders = encoders.iter().filter_map(Encoder::wanted_edge);
+        let edges = edges.cloned().chain(to_encoders);
+        let edges: Vec<Edge> = edges.filter(|edge| has_output(&edge.from)).collect();
+        let all_edges: Vec<&Edge> = edges.iter().collect();
+        let is_wanted = |edge: &&Edge| !puts_self_monitor_on_air(edge, &all_edges);
+        let edges = edges.iter().filter(is_wanted).cloned().collect();
         Self {
             players,
             microphones,
@@ -144,9 +192,14 @@ impl<'a> Wanted<'a> {
         self.keeps(&NodeId::Utility(id.to_owned()))
     }
 
-    /// Whether a node of the app stays.
+    /// Whether a node of the app stays, or an encoder keeps an input of its own.
     fn keeps(&self, node: &NodeId) -> bool {
-        self.routing.has_node(node) && !self.replaced.contains(node)
+        match node {
+            NodeId::Module(_) => self.edges.iter().any(|edge| edge.to.node == *node),
+            NodeId::Host(_) | NodeId::Utility(_) => {
+                self.routing.has_node(node) && !self.replaced.contains(node)
+            }
+        }
     }
 
     /// Whether what comes out of the node stays.
@@ -180,10 +233,71 @@ fn is_self_monitor(edge: &Edge) -> bool {
     edge.from.port == SELF_MONITOR && edge.target_kind == TargetKind::Input
 }
 
-/// Whether over this connection the sound that a microphone has before push-to-talk gets to the
-/// master, with these others.
+/// Whether over this connection the sound that a microphone has before push-to-talk gets on air, with
+/// these others.
 fn puts_self_monitor_on_air(edge: &Edge, edges: &[&Edge]) -> bool {
-    is_self_monitor(edge) && leads_to(&edge.to.node, &MASTER, edges)
+    is_self_monitor(edge) && leads_to_air(&edge.to.node, edges)
+}
+
+/// Whether the sound that goes into the node gets to the master or to an encoder over these connections.
+fn leads_to_air(node: &NodeId, edges: &[&Edge]) -> bool {
+    let ends = edges.iter().map(|edge| &edge.to.node);
+    // Nothing that a graph has a connection to is a module, except for the encoders.
+    let encoders = ends.filter(|node| matches!(node, NodeId::Module(_)));
+    let mut on_air = encoders.chain([&MASTER]);
+    on_air.any(|target| leads_to(node, target, edges))
+}
+
+impl Encoder {
+    /// The node that it is in a connection. No window has such an id.
+    fn node(tap_id: u64) -> NodeId {
+        NodeId::Module(format!("encoder:{tap_id}"))
+    }
+
+    /// The connection for what the user chose. `None` for the master, which the encoder has a tap on.
+    fn wanted_edge(&self) -> Option<Edge> {
+        (self.chosen.node != MASTER).then(|| Edge {
+            from: self.chosen.clone(),
+            to: Endpoint::new(Self::node(self.tap_id), IN),
+            origin: Origin::Auto,
+            target_kind: TargetKind::Input,
+        })
+    }
+
+    /// Returns the node that it has its tap on.
+    fn add_to(&self, builder: &mut GraphBuilder, master: graph::NodeId) -> graph::NodeId {
+        let Some(own_input) = &self.own_input else {
+            return master;
+        };
+        let node = builder.add(if own_input.leaves {
+            own_input.handle.to_master()
+        } else {
+            own_input.handle.to_own()
+        });
+        builder.connect_to_input(master, node, encoder_input::MASTER);
+        node
+    }
+
+    fn tell(&self, hears_chosen: bool) {
+        let heard = Heard {
+            input: match hears_chosen {
+                true => self.chosen.clone(),
+                false => Endpoint::master(),
+            },
+            has_fallen_back: !hears_chosen && self.chosen.node != MASTER,
+        };
+        self.heard
+            .send_if_modified(|before| mem::replace(before, heard.clone()) != heard);
+    }
+}
+
+impl OwnInput {
+    fn new(handle: EncoderInputHandle) -> Self {
+        Self {
+            handle,
+            leaves: false,
+        }
+    }
 }
 
 impl Connection {
@@ -202,12 +316,14 @@ impl Wiring {
             microphones: Vec::new(),
             with_self_monitor: Vec::new(),
             connections: Vec::new(),
-            taps: Vec::new(),
+            encoders: Vec::new(),
             outputs: Vec::new(),
             devices: Vec::new(),
             sends: Vec::new(),
             leaving: Vec::new(),
             fades: None,
+            routing: Routing::default(),
+            is_changing: false,
         }
     }
 
@@ -231,12 +347,18 @@ impl Wiring {
         send: impl FnOnce(Graph),
     ) -> Option<Unfinished<'a>> {
         let replaced = self.set_params(routing);
-        let mut wanted = Wanted::new(players, microphones, routing, replaced);
+        let mut wanted = Wanted::new(players, microphones, routing, &self.encoders, replaced);
+        let edges: Vec<&Edge> = wanted.edges.iter().collect();
         let to_air = self.with_self_monitor.iter();
-        let to_air = to_air.filter(|node| leads_to(node, &MASTER, &wanted.edges));
+        let to_air = to_air.filter(|node| leads_to_air(node, &edges));
         wanted.replaced.extend(to_air.cloned());
+        for encoder in &self.encoders {
+            encoder.tell(wanted.keeps(&Encoder::node(encoder.tap_id)));
+        }
+        self.routing.clone_from(routing);
         self.connect_outputs(routing);
         let has_to_lose = self.has_to_lose(&wanted);
+        self.is_changing = has_to_lose;
         let comes_after = has_to_lose && !self.fits_next_to(&wanted);
         let mut is_added = !comes_after && self.add(&wanted, next_stable_id);
         let leaving_players = self.silence_what_leaves(&wanted);
@@ -266,6 +388,7 @@ impl Wiring {
         if !is_silent && Instant::now() < change.deadline {
             return false;
         }
+        self.is_changing = false;
         if !has_faded {
             // The engine stalls. What left can still be in the monitor, which may go to the master
             // from here on.
@@ -406,30 +529,40 @@ impl Wiring {
         let new_buses = wanted.routing.buses.iter();
         let new_buses = new_buses.filter(|name| !named.contains(name));
         let edges = self.connections.iter().map(|connection| &connection.edge);
-        let edges: Vec<&Edge> = edges.chain(wanted.edges.iter().copied()).collect();
-        let mut with_self_monitor = self.with_self_monitor.iter();
+        let edges: Vec<&Edge> = edges.chain(&wanted.edges).collect();
         wanted.replaced.is_empty()
             && named.len() + new_buses.count() <= MAX_NAMED_BUSES
             && find_loop(edges.iter().copied()).is_none()
-            && !edges.iter().any(|it| puts_self_monitor_on_air(it, &edges))
-            && !with_self_monitor.any(|node| leads_to(node, &MASTER, &edges))
+            && self.keeps_self_monitor_off_air(&edges)
+    }
+
+    /// Whether what the DJ hears of a microphone stays off air with these connections.
+    fn keeps_self_monitor_off_air(&self, edges: &[&Edge]) -> bool {
+        let mut with_self_monitor = self.with_self_monitor.iter();
+        !edges.iter().any(|it| puts_self_monitor_on_air(it, edges))
+            && !with_self_monitor.any(|node| leads_to_air(node, edges))
     }
 
     /// Adds what is wanted and isn't here yet. False when everything was.
     fn add(&mut self, wanted: &Wanted<'_>, next_stable_id: impl Fn() -> u32) -> bool {
         let mut added = false;
-        let new_edges: Vec<&Edge> = wanted
-            .edges
-            .iter()
-            .copied()
-            .filter(|edge| !self.connections.iter().any(|it| it.joins_as(edge)))
-            .collect();
-        for edge in new_edges {
+        for edge in &wanted.edges {
+            if self.connections.iter().any(|it| it.joins_as(edge)) {
+                continue;
+            }
+            let is_new = !self.has_node(&edge.to.node);
+            if is_new && matches!(edge.to.node, NodeId::Module(_)) {
+                let mut encoders = self.encoders.iter_mut();
+                let encoder = encoders.find(|it| Encoder::node(it.tap_id) == edge.to.node);
+                // One that stopped while the change waited has nothing to hear any more.
+                let Some(encoder) = encoder else { continue };
+                encoder.own_input = Some(OwnInput::new(EncoderInputHandle::from_master()));
+            }
             // What comes out of a new node fades in, so what goes into it doesn't have to.
-            let fade = if self.has_node(&edge.to.node) {
-                FadeHandle::silent()
-            } else {
+            let fade = if is_new {
                 FadeHandle::full()
+            } else {
+                FadeHandle::silent()
             };
             self.connections.push(Connection {
                 edge: edge.clone(),
@@ -477,7 +610,10 @@ impl Wiring {
             NodeId::Host(HostNode::Bus(name)) => self.buses.named().contains(name),
             NodeId::Host(HostNode::Master | HostNode::Monitor) => true,
             NodeId::Utility(id) => self.utilities.iter().any(|(other, _)| other == id),
-            NodeId::Module(_) => false,
+            NodeId::Module(_) => {
+                let mut encoders = self.encoders.iter();
+                encoders.any(|it| it.own_input.is_some() && Encoder::node(it.tap_id) == *node)
+            }
         }
     }
 
@@ -508,6 +644,11 @@ impl Wiring {
                 && wanted.keeps(&edge.to.node)
                 && !leaving.iter().any(|player| player.has_output(&edge.from));
         }
+        for encoder in &mut self.encoders {
+            if let Some(own_input) = &mut encoder.own_input {
+                own_input.leaves = !wanted.keeps(&Encoder::node(encoder.tap_id));
+            }
+        }
         leaving
     }
 
@@ -519,6 +660,11 @@ impl Wiring {
         self.microphones.retain(|it| wanted.has_microphone(it));
         self.utilities.retain(|(id, _)| wanted.keeps_utility(id));
         self.with_self_monitor.retain(|node| wanted.keeps(node));
+        for encoder in &mut self.encoders {
+            if !wanted.keeps(&Encoder::node(encoder.tap_id)) {
+                encoder.own_input = None;
+            }
+        }
         for name in self.buses.named().to_vec() {
             if !wanted.routing.buses.contains(&name) {
                 self.buses.remove(&name);
@@ -526,18 +672,76 @@ impl Wiring {
         }
     }
 
-    /// A tap on the master, which the encoders read.
-    pub(crate) fn add_tap(&mut self, tap_id: u64, tap: TapHandle) {
-        self.taps.push((tap_id, tap));
+    /// A tap for an encoder that hears `chosen`, which is a port of a node that isn't the monitor. It
+    /// waits for nothing. When that port isn't here, or something has to leave first, the encoder hears
+    /// the master until the next change.
+    pub(crate) fn add_tap(
+        &mut self,
+        tap_id: u64,
+        tap: TapHandle,
+        chosen: Endpoint,
+    ) -> watch::Receiver<Heard> {
+        let (heard, receiver) = watch::channel(Heard::chosen(Endpoint::master()));
+        let mut encoder = Encoder {
+            tap_id,
+            tap,
+            chosen,
+            own_input: None,
+            heard,
+        };
+        if let Some(edge) = encoder.wanted_edge().filter(|edge| self.fits(edge)) {
+            encoder.own_input = Some(OwnInput::new(EncoderInputHandle::from_start()));
+            encoder.tell(true);
+            self.connections.push(Connection {
+                edge,
+                fade: FadeHandle::full(),
+                fades_out: false,
+            });
+        }
+        self.encoders.push(encoder);
+        receiver
+    }
+
+    /// Whether this connection to an encoder can come now.
+    fn fits(&self, edge: &Edge) -> bool {
+        let edges = self.connections.iter().map(|connection| &connection.edge);
+        let edges: Vec<&Edge> = edges.chain([edge]).collect();
+        !self.is_changing && self.has_output(&edge.from) && self.keeps_self_monitor_off_air(&edges)
     }
 
     pub(crate) fn remove_tap(&mut self, tap_id: u64) {
-        self.taps.retain(|(id, _)| *id != tap_id);
+        self.encoders.retain(|encoder| encoder.tap_id != tap_id);
+        let node = Encoder::node(tap_id);
+        self.connections.retain(|it| it.edge.to.node != node);
+    }
+
+    /// What the encoder on this tap hears from the next change on.
+    pub(crate) fn choose_input(&mut self, tap_id: u64, chosen: Endpoint) {
+        let mut encoders = self.encoders.iter_mut();
+        if let Some(encoder) = encoders.find(|encoder| encoder.tap_id == tap_id) {
+            encoder.chosen = chosen;
+        }
+    }
+
+    /// What the last change asked for.
+    pub(crate) fn playing(&self) -> (Vec<EnginePlayer>, Vec<Arc<EngineMicrophone>>, Routing) {
+        (
+            self.players.clone(),
+            self.microphones.clone(),
+            self.routing.clone(),
+        )
+    }
+
+    /// Whether this connection is there, and stays.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn has_connection(&self, edge: &Edge) -> bool {
+        let mut connections = self.connections.iter();
+        connections.any(|it| it.joins_as(edge) && !it.fades_out)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn tap_ids(&self) -> Vec<u64> {
-        self.taps.iter().map(|(tap_id, _)| *tap_id).collect()
+        self.encoders.iter().map(|encoder| encoder.tap_id).collect()
     }
 
     pub(crate) fn graph(&mut self) -> Graph {
@@ -558,6 +762,11 @@ impl Wiring {
             .iter()
             .map(|(_, control)| control.add_to(&mut builder))
             .collect();
+        let encoder_inputs: Vec<graph::NodeId> = self
+            .encoders
+            .iter()
+            .map(|encoder| encoder.add_to(&mut builder, buses.master.output))
+            .collect();
         let utility = |id: &str| {
             let index = self.utilities.iter().position(|(other, _)| other == id)?;
             Some(utilities[index])
@@ -577,13 +786,17 @@ impl Wiring {
             let edge = &connection.edge;
             let from = output(&edge.from);
             let to = match &edge.to.node {
-                NodeId::Host(node) => buses.input(node),
-                NodeId::Utility(id) => utility(id),
-                NodeId::Module(_) => None,
+                NodeId::Host(node) => buses.input(node).map(|bus| (bus, 0)),
+                NodeId::Utility(id) => utility(id).map(|node| (node, 0)),
+                NodeId::Module(_) => {
+                    let mut encoders = self.encoders.iter();
+                    let index = encoders.position(|it| Encoder::node(it.tap_id) == edge.to.node);
+                    index.map(|index| (encoder_inputs[index], encoder_input::OWN))
+                }
             };
-            let (from, to) = from.zip(to).expect("both ends of a connection are there");
+            let (from, (to, input)) = from.zip(to).expect("both ends of a connection are there");
             let edge = match edge.target_kind {
-                TargetKind::Input => builder.connect(from, to),
+                TargetKind::Input => builder.connect_to_input(from, to, input),
                 TargetKind::Sidechain => builder.connect_sidechain(from, to, ducker::SIDECHAIN),
             };
             if connection.fades_out {
@@ -600,8 +813,8 @@ impl Wiring {
             );
             builder.send(from, send.sink, &send.gain, has_limiter);
         }
-        for (_, tap) in &self.taps {
-            builder.tap(buses.master.output, tap);
+        for (encoder, node) in self.encoders.iter().zip(&encoder_inputs) {
+            builder.tap(*node, &encoder.tap);
         }
         let graph = builder
             .compile(buses.master.output)

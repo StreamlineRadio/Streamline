@@ -54,6 +54,8 @@ export interface StreamConfig extends StreamServer {
 	bitrateKbps: number;
 	sampleRate: number;
 	channels: number;
+	/** The output that it hears, such as `out` of `bus:talk`. The master when it is left out. */
+	input?: { node: string; port: string };
 	mount: string;
 	username: string | null;
 	publicListing: boolean;
@@ -144,7 +146,7 @@ export interface EncodersHost {
 	keepPasswordInMemory(encoderId: string, server: StreamServer, password: string): Promise<unknown>;
 	/** Reactive: reading it in a template or `$derived` follows the store. */
 	status(encoderId: string): EncoderStatus | undefined;
-	/** The level of the master, which every encoder takes, linear per channel. Reactive. */
+	/** The level of the master, linear per channel. Reactive. */
 	masterLevel(): readonly [left: number, right: number];
 }
 

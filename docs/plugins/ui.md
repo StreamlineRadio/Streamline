@@ -350,7 +350,7 @@ interface = "streamline:deck@1"
 access = "read"
 ```
 
-An encoder has no level of its own yet. Every encoder sends the master, so show that one: `{ instance: 'master', interface: 'streamline:master@1' }`.
+An encoder has no level of its own yet. It sends the master unless the user picks another input for it, so show that one: `{ instance: 'master', interface: 'streamline:master@1' }`.
 
 The meters are behind your page:
 

@@ -318,5 +318,5 @@ The components are in your own file. A later Streamline doesn't change them, so 
 
 ## What there isn't yet
 
-- a level for each encoder (#343). They all send the master, which has one
+- a level for each encoder (#343). They send the master unless the user picks another input, and the master has one
 - dragging songs between a window that popped out and another one. [Within Streamline](./ui.md#dragging-songs) you can

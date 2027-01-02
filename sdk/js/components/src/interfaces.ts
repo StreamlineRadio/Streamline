@@ -448,8 +448,9 @@ export interface LibraryListsChanged {
 }
 
 /**
- * The mix that every encoder gets. What this computer plays is another mix, the monitor. It has one
- * instance, `master`, which is always there, and no commands and no events.
+ * The mix that an encoder gets, unless the user picks another input for it. What this computer plays
+ * is another mix, the monitor. It has one instance, `master`, which is always there, and no commands
+ * and no events.
  */
 export interface MasterState {
 	/** Live. */

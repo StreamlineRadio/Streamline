@@ -215,7 +215,7 @@ mod tests {
             window.title = (*title).to_owned();
             layout.instances.push(window);
         }
-        let ports = layout.routing.settle(&layout.instances, plugins);
+        let ports = layout.routing.settle(&layout.instances, plugins, &[]);
         (layout, ports)
     }
 

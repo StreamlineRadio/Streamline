@@ -3,6 +3,7 @@
 //! config never holds the password. Its server can change here without the password going along:
 //! that stays with the server it was saved for (see `streamline_core::secrets`).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -10,13 +11,17 @@ use specta::Type;
 use streamline_broadcast::encoders::recording::RecordingConfig;
 use streamline_broadcast::encoders::{
     EncoderError, EncoderFieldError, Encoders, StreamConfig, StreamFormat, encoder_config,
-    encoder_field, failed, invalid_fields, password_ref,
+    encoder_field, encoder_input, failed, invalid_fields, password_ref,
 };
+use streamline_core::layouts::{Layouts, MICROPHONE_MODULE_ID};
+use streamline_core::routing::{Endpoint, NodeId, SELF_MONITOR, built_in_ports};
 use streamline_core::secrets::Secrets;
 use streamline_db::encoder_configs::{self, EncoderConfig};
 use streamline_db::{Connection, Writer};
+use streamline_plugin_api::PortKind;
 use tauri::State;
 
+use crate::decks::Decks;
 use crate::encoder_commands::blocking;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -44,7 +49,8 @@ pub async fn encoder_list(
 }
 
 /// Checks the encoder like `encoder_start` does, and that it has a name, then saves it in place
-/// of the one with the same id. A running encoder isn't touched: the webview starts it again.
+/// of the one with the same id. A running encoder takes its new input at once, and its stream goes on.
+/// For anything else the webview starts it again.
 ///
 /// This is also where a yes of the user is used: when `secret_use_for_server` held a yes to use the
 /// stored password of this encoder for the server it is saved with, the password moves to that
@@ -53,31 +59,21 @@ pub async fn encoder_list(
 /// off again asks.
 #[tauri::command]
 pub async fn encoder_save(
+    configs: State<'_, Arc<EncoderConfigs>>,
+    encoders: State<'_, Arc<Encoders>>,
     secrets: State<'_, Arc<Secrets>>,
     encoder: SavedEncoder,
 ) -> Result<(), EncoderError> {
+    let configs = Arc::clone(&configs);
+    let encoders = Arc::clone(&encoders);
     let secrets = Arc::clone(&secrets);
-    blocking(move || save(&secrets, encoder)).await
-}
-
-fn save(secrets: &Secrets, encoder: SavedEncoder) -> Result<(), EncoderError> {
-    let mut fields = Vec::new();
-    if encoder.name.trim().is_empty() {
-        fields.push(encoder_field("name", EncoderFieldError::MissingName));
-    }
-    fields.extend(invalid_fields(&encoder.config));
-    if !fields.is_empty() {
-        return Err(EncoderError::Invalid { fields });
-    }
-    let secret_ref = password_ref(&encoder.config.encoder_id);
-    let server = encoder.config.server();
-    let row = encoder_config(&encoder.config, encoder.name);
-    secrets
-        .move_at_save(&secret_ref, &server, move |conn| {
-            encoder_configs::save(conn, &row)
-        })
-        .map_err(failed)?;
-    Ok(())
+    blocking(move || {
+        let encoder_id = encoder.config.encoder_id.clone();
+        configs.save(&secrets, encoder)?;
+        configs.apply_saved_input(&encoders, &encoder_id);
+        Ok(())
+    })
+    .await
 }
 
 /// Stops the encoder, then removes its password, its config and its status. An id that isn't
@@ -98,6 +94,7 @@ pub async fn encoder_delete(
             secrets.delete(&password_ref(&encoder_id)).map_err(failed)?;
         }
         configs.delete(&encoder_id)?;
+        configs.apply_saved_input(&encoders, &encoder_id);
         encoders.forget(&encoder_id);
         Ok(())
     })
@@ -107,14 +104,123 @@ pub async fn encoder_delete(
 pub struct EncoderConfigs {
     db_writer: Arc<Writer>,
     db: Mutex<Connection>,
+    layouts: Layouts,
+    decks: Option<Arc<Decks>>,
+    /// What the layouts keep off the monitor for the encoders. It is held from the moment that an
+    /// encoder is read until it runs by that, so what was saved last counts. Only the commands that
+    /// start, save or delete an encoder wait for it.
+    kept_off_monitor: Mutex<Vec<NodeId>>,
 }
 
 impl EncoderConfigs {
-    pub fn new(db_writer: Arc<Writer>, db: Connection) -> Self {
-        Self {
+    /// The layouts go by what the saved encoders hear from here on. The decks don't follow yet.
+    pub fn new(
+        db_writer: Arc<Writer>,
+        db: Connection,
+        layouts: Layouts,
+        decks: Option<Arc<Decks>>,
+    ) -> Self {
+        let configs = Self {
             db_writer,
             db: Mutex::new(db),
+            layouts,
+            decks,
+            kept_off_monitor: Mutex::default(),
+        };
+        if let Some(inputs) = configs.saved_inputs() {
+            let nodes = nodes_of(&inputs);
+            configs.layouts.set_encoder_inputs(nodes.clone());
+            *lock(&configs.kept_off_monitor) = nodes;
         }
+        configs
+    }
+
+    /// Runs `start` with what is saved for the encoder now. An input that is saved meanwhile gets there
+    /// after it.
+    pub fn start<T>(
+        &self,
+        encoder_id: &str,
+        start: impl FnOnce(RunConfig) -> Result<T, EncoderError>,
+    ) -> Result<T, EncoderError> {
+        let _kept_off = lock(&self.kept_off_monitor);
+        start(self.get(encoder_id)?)
+    }
+
+    /// Has the encoder hear the input that is saved now, if it runs. The app connects nothing that takes
+    /// the monitor to what a saved encoder hears. It blocks like [`Decks::follow`].
+    fn apply_saved_input(&self, encoders: &Encoders, encoder_id: &str) {
+        let mut kept_off = lock(&self.kept_off_monitor);
+        let Some(mut inputs) = self.saved_inputs() else {
+            return;
+        };
+        let nodes = nodes_of(&inputs);
+        // The encoder hears its old input until it has the new one.
+        self.keep_off_monitor([&kept_off[..], &nodes].concat());
+        if let Some(input) = inputs.remove(encoder_id) {
+            encoders.set_input(encoder_id, input);
+        }
+        self.keep_off_monitor(nodes.clone());
+        *kept_off = nodes;
+    }
+
+    fn keep_off_monitor(&self, nodes: Vec<NodeId>) {
+        if self.layouts.set_encoder_inputs(nodes)
+            && let Some(decks) = &self.decks
+        {
+            decks.follow();
+        }
+    }
+
+    /// By encoder. `None` when they can't be read.
+    fn saved_inputs(&self) -> Option<HashMap<String, Endpoint>> {
+        let rows = encoder_configs::list(&self.db());
+        let rows = rows.inspect_err(|err| tracing::error!(%err, "cannot read the encoders"));
+        let inputs = rows.ok()?.into_iter();
+        Some(
+            inputs
+                .map(|row| (row.id.clone(), encoder_input(&row)))
+                .collect(),
+        )
+    }
+
+    fn save(&self, secrets: &Secrets, encoder: SavedEncoder) -> Result<(), EncoderError> {
+        let mut fields = Vec::new();
+        if encoder.name.trim().is_empty() {
+            fields.push(encoder_field("name", EncoderFieldError::MissingName));
+        }
+        fields.extend(invalid_fields(&encoder.config));
+        if let Some(error) = self.window_error(&encoder.config.input)? {
+            fields.push(encoder_field("input", error));
+        }
+        if !fields.is_empty() {
+            return Err(EncoderError::Invalid { fields });
+        }
+        let secret_ref = password_ref(&encoder.config.encoder_id);
+        let server = encoder.config.server();
+        let row = encoder_config(&encoder.config, encoder.name);
+        secrets
+            .move_at_save(&secret_ref, &server, move |conn| {
+                encoder_configs::save(conn, &row)
+            })
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    /// What is wrong with a port of a window as the input of an encoder. The ports of a plugin aren't
+    /// checked, and neither is a window that is gone: the encoder hears the master for those.
+    fn window_error(&self, input: &Endpoint) -> Result<Option<EncoderFieldError>, EncoderError> {
+        let NodeId::Module(window_id) = &input.node else {
+            return Ok(None);
+        };
+        let module_id = self.layouts.module_of(window_id).map_err(failed)?;
+        let module_id = module_id.unwrap_or_default();
+        if module_id == MICROPHONE_MODULE_ID && input.port == SELF_MONITOR {
+            return Ok(Some(EncoderFieldError::NotForAir));
+        }
+        let ports = built_in_ports(&module_id);
+        let mut outputs = ports.iter().filter(|port| port.kind == PortKind::Output);
+        let is_there = ports.is_empty() || outputs.any(|port| port.name == input.port);
+        Ok((!is_there).then_some(EncoderFieldError::InvalidInput))
     }
 
     fn list(&self) -> Result<Vec<SavedEncoder>, EncoderError> {
@@ -151,8 +257,20 @@ impl EncoderConfigs {
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
-        self.db.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.db)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The nodes that may not get the monitor. The master is kept off it anyway.
+fn nodes_of(inputs: &HashMap<String, Endpoint>) -> Vec<NodeId> {
+    let nodes = inputs.values().map(|input| input.node.clone());
+    nodes
+        .filter(|node| *node != Endpoint::master().node)
+        .collect()
 }
 
 /// None for a row that the encoders can't run yet.
@@ -160,7 +278,8 @@ fn run_config(row: EncoderConfig) -> Option<RunConfig> {
     if row.kind == "file" {
         return RecordingConfig::from_row(row).map(RunConfig::Recording);
     }
-    stream_encoder(row).map(|encoder| RunConfig::Stream(encoder.config))
+    stream_encoder(row)
+        .map(|SavedEncoder { name, config }| RunConfig::Stream(StreamConfig { name, ..config }))
 }
 
 /// None for a row that isn't MP3 to Icecast: the webview has no dialog for one yet.
@@ -174,9 +293,10 @@ fn stream_encoder(row: EncoderConfig) -> Option<SavedEncoder> {
         return None;
     }
     Some(SavedEncoder {
-        name: row.name,
         config: StreamConfig {
+            input: encoder_input(&row),
             encoder_id: row.id,
+            name: String::new(),
             format: StreamFormat::parse(&row.format)?,
             bitrate_kbps: row.bitrate_kbps,
             sample_rate: row.sample_rate,
@@ -192,26 +312,46 @@ fn stream_encoder(row: EncoderConfig) -> Option<SavedEncoder> {
             genre: row.genre,
             url: row.url,
         },
+        name: row.name,
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::net::TcpListener;
+    use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
     use streamline_broadcast::test_host::{Host, config, host, status};
+    use streamline_core::autoconnect::{PluginPort, PluginPorts, Plugins};
+    use streamline_core::layouts::{
+        DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, SAVE_DEBOUNCE, WindowPlace,
+    };
+    use streamline_core::routing::{OUT, Routing};
+    use streamline_plugin_api::Connect;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context};
     use tauri::webview::InvokeRequest;
 
     use super::*;
 
+    /// The saved encoders of an app without an engine.
+    pub(crate) fn saved_encoders(db_writer: &Arc<Writer>, db_path: &Path) -> EncoderConfigs {
+        let layouts = Layouts::open(
+            Arc::clone(db_writer),
+            streamline_db::open(db_path).unwrap(),
+            tauri::async_runtime::handle().inner().clone(),
+            SAVE_DEBOUNCE,
+        );
+        let db = streamline_db::open(db_path).unwrap();
+        EncoderConfigs::new(Arc::clone(db_writer), db, layouts.unwrap(), None)
+    }
+
     fn configs(host: &Host) -> EncoderConfigs {
-        EncoderConfigs::new(
-            Arc::clone(&host.db_writer),
-            streamline_db::open(&host.db_path).unwrap(),
-        )
+        saved_encoders(&host.db_writer, &host.db_path)
     }
 
     fn saved(name: &str, config: StreamConfig) -> SavedEncoder {
@@ -234,33 +374,189 @@ mod tests {
                 description: Some("Live".to_owned()),
                 genre: Some("Jazz".to_owned()),
                 url: Some("https://radio.example".to_owned()),
+                input: port("bus:talk", OUT),
                 ..config(8000, "/live")
             },
         );
 
-        save(&host.secrets, encoder.clone()).unwrap();
+        configs.save(&host.secrets, encoder.clone()).unwrap();
 
         assert_eq!(configs.list(), Ok(vec![encoder]));
+    }
+
+    fn port(node: &str, port: &str) -> Endpoint {
+        Endpoint::new(node.parse().unwrap(), port)
+    }
+
+    /// The encoder `main`, which hears this port.
+    fn hears(input: Endpoint) -> SavedEncoder {
+        let stream = config(8000, "/live");
+        saved("Main", StreamConfig { input, ..stream })
+    }
+
+    const PLACE: WindowPlace = WindowPlace {
+        x: 0.0,
+        y: 0.0,
+        width: 480.0,
+        height: 208.0,
+    };
+
+    #[test]
+    fn an_encoder_runs_with_its_name_and_its_input() {
+        let host = host();
+        let configs = configs(&host);
+        configs
+            .save(&host.secrets, hears(port("bus:talk", OUT)))
+            .unwrap();
+
+        let Ok(RunConfig::Stream(stream)) = configs.get("main") else {
+            panic!("the encoder has no config to run with");
+        };
+        assert_eq!(stream.name, "Main");
+        assert_eq!(stream.input, port("bus:talk", OUT));
+
+        // What can't be read is the master.
+        let row = EncoderConfig {
+            input: streamline_db::routing::Port {
+                node: "bus:Not A Name".to_owned(),
+                port: OUT.to_owned(),
+            },
+            ..encoder_config(&stream, "Main".to_owned())
+        };
+        configs
+            .write(move |conn| encoder_configs::save(conn, &row))
+            .unwrap();
+        let Ok(RunConfig::Stream(stream)) = configs.get("main") else {
+            panic!("the encoder has no config to run with");
+        };
+        assert_eq!(stream.input, Endpoint::master());
+    }
+
+    #[test]
+    fn an_encoder_hears_the_outputs_of_a_window_except_the_one_for_the_dj_alone() {
+        let host = host();
+        let configs = configs(&host);
+        let window = |module_id| configs.layouts.add_instance(module_id, PLACE, "Default").id;
+        let microphone = window(MICROPHONE_MODULE_ID);
+        let deck = window(DECK_MODULE_ID);
+        let output = window(LOCAL_OUTPUT_MODULE_ID);
+        let plugin = window("com.alice.mixer");
+
+        for (window, name, error) in [
+            (microphone.as_str(), OUT, None),
+            (&microphone, SELF_MONITOR, Some("notForAir")),
+            (&deck, OUT, None),
+            (&deck, "wet", Some("invalidInput")),
+            (&output, "in", Some("invalidInput")),
+            (&plugin, SELF_MONITOR, None),
+            ("gone", OUT, None),
+        ] {
+            let saved = configs.save(&host.secrets, hears(port(window, name)));
+            let saved = serde_json::to_value(saved.err()).unwrap();
+            let expected = error.map(|kind| {
+                json!({"kind": "invalid", "fields": [
+                    {"field": "input", "error": {"kind": kind}}
+                ]})
+            });
+            assert_eq!(saved, json!(expected), "{window}#{name}");
+        }
+    }
+
+    /// A plugin that asks for the monitor.
+    #[test]
+    fn what_a_saved_encoder_hears_is_kept_off_the_monitor() {
+        const LISTENER: &str = "com.alice.listener";
+        let host = host();
+        let configs = configs(&host);
+        let plugin = PluginPorts {
+            has_window: true,
+            implements: Vec::new(),
+            ports: vec![PluginPort {
+                name: "in".to_owned(),
+                kind: PortKind::Input,
+                connect: Some(Connect::All(vec!["host:monitor".parse().unwrap()])),
+            }],
+        };
+        configs.layouts.set_plugins(Arc::new(Plugins {
+            read: BTreeMap::from([(LISTENER.to_owned(), plugin)]),
+            installed: BTreeSet::from([LISTENER.to_owned()]),
+        }));
+        let window = configs.layouts.add_instance(LISTENER, PLACE, "Default").id;
+        let hears_the_monitor = |configs: &EncoderConfigs| {
+            let edges = configs.layouts.active().unwrap().routing.edges;
+            edges.iter().any(|edge| edge.to == port(&window, "in"))
+        };
+        assert!(hears_the_monitor(&configs));
+
+        configs
+            .save(&host.secrets, hears(port(&window, OUT)))
+            .unwrap();
+        configs.apply_saved_input(&host.encoders, "main");
+        assert!(!hears_the_monitor(&configs));
+
+        configs
+            .save(&host.secrets, hears(Endpoint::master()))
+            .unwrap();
+        configs.apply_saved_input(&host.encoders, "main");
+        assert!(hears_the_monitor(&configs));
+    }
+
+    /// Two saves overlap: the second is done before the first one gets to the encoder.
+    #[test]
+    fn a_running_encoder_hears_what_is_saved_now_whichever_save_gets_to_it_last() {
+        let host = host();
+        let configs = configs(&host);
+        let buses = Routing {
+            buses: ["talk", "music"].map(|name| name.parse().unwrap()).to_vec(),
+            ..Routing::default()
+        };
+        let audio_engine = host.audio_engine.as_deref().unwrap();
+        audio_engine.set_players(Vec::new(), &buses);
+        host.store_password(host.port, "hackme");
+        host.start(config(host.port, "/live")).unwrap();
+        let input = || status(&host.store, "main")["input"]["node"].clone();
+        assert_eq!(input(), "host:master");
+
+        for node in ["bus:music", "bus:talk"] {
+            configs.save(&host.secrets, hears(port(node, OUT))).unwrap();
+        }
+
+        configs.apply_saved_input(&host.encoders, "main");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while input() != "bus:talk" {
+            assert!(Instant::now() < deadline, "it hears {}", input());
+            thread::sleep(Duration::from_millis(1));
+        }
+        configs.apply_saved_input(&host.encoders, "main");
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(input(), "bus:talk");
+        let talk = "bus:talk".parse().unwrap();
+        assert_eq!(*lock(&configs.kept_off_monitor), [talk]);
     }
 
     #[test]
     fn saving_the_same_id_again_replaces_the_encoder() {
         let host = host();
         let configs = configs(&host);
-        save(&host.secrets, saved("Old", config(8000, "/live"))).unwrap();
-        save(
-            &host.secrets,
-            saved(
-                "Other",
-                StreamConfig {
-                    encoder_id: "other".to_owned(),
-                    ..config(8000, "/other")
-                },
-            ),
-        )
-        .unwrap();
+        configs
+            .save(&host.secrets, saved("Old", config(8000, "/live")))
+            .unwrap();
+        configs
+            .save(
+                &host.secrets,
+                saved(
+                    "Other",
+                    StreamConfig {
+                        encoder_id: "other".to_owned(),
+                        ..config(8000, "/other")
+                    },
+                ),
+            )
+            .unwrap();
 
-        save(&host.secrets, saved("New", config(8010, "/new"))).unwrap();
+        configs
+            .save(&host.secrets, saved("New", config(8010, "/new")))
+            .unwrap();
 
         let names: Vec<_> = configs
             .list()
@@ -282,7 +578,7 @@ mod tests {
         let host = host();
         let configs = configs(&host);
 
-        let refused = save(
+        let refused = configs.save(
             &host.secrets,
             saved(
                 " ",
@@ -308,7 +604,9 @@ mod tests {
     fn the_list_leaves_out_configs_that_are_not_mp3_to_icecast() {
         let host = host();
         let configs = configs(&host);
-        save(&host.secrets, saved("Main", config(8000, "/live"))).unwrap();
+        configs
+            .save(&host.secrets, saved("Main", config(8000, "/live")))
+            .unwrap();
         let recording = EncoderConfig {
             id: "recording".to_owned(),
             kind: "file".to_owned(),
@@ -380,6 +678,7 @@ mod tests {
             "bitrateKbps": 128,
             "sampleRate": 44100,
             "channels": 2,
+            "input": { "node": "bus:talk", "port": "out" },
             "host": "127.0.0.1",
             "port": port,
             "tls": true,

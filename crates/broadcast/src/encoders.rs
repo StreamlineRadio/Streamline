@@ -1,8 +1,9 @@
-//! The encoders the app runs. Each reads a tap on the engine's out and encodes it on its own
-//! thread. It streams MP3 or AAC to an Icecast server, or records to files (see [`recording`]). A start
-//! carries the whole config: the app starts no encoder by itself. The password isn't in it, and
-//! only goes to the server it was saved or entered for. The status of each encoder is in the
-//! store, under [`STATUS_INTERFACE`] with the encoder id as the instance.
+//! The encoders the app runs. Each reads a tap on what it hears, which is the master unless the user
+//! chose another output for it, and encodes it on its own thread. It streams MP3 or AAC to an Icecast
+//! server, or records to files (see [`recording`]). A start carries the whole config: the app starts no
+//! encoder by itself. The password isn't in it, and only goes to the server it was saved or entered
+//! for. The status of each encoder is in the store, under [`STATUS_INTERFACE`] with the encoder id as
+//! the instance.
 
 pub mod recording;
 
@@ -10,7 +11,7 @@ use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
@@ -23,6 +24,7 @@ use streamline_audio::{BLOCK_FRAMES, CHANNELS};
 use streamline_core::health::{EncoderCounters, Health};
 use streamline_core::logging;
 use streamline_core::onair::OnAir;
+use streamline_core::routing::{Endpoint, HostNode, NodeId, OUT, port_row, read_port};
 use streamline_core::secrets::{Secrets, StreamServer, validate_password};
 use streamline_core::store::{FieldType, InterfaceSchema, PublishError, Store};
 use streamline_core::toasts::{Toast, Toasts};
@@ -43,6 +45,7 @@ use tokio::time::MissedTickBehavior;
 use crate::audio::AudioEngine;
 #[cfg(debug_assertions)]
 use crate::slow_sink::SlowSink;
+use crate::wiring::Heard;
 
 /// How often the blocks on an encoder's tap move into its PCM ring.
 const PUMP_INTERVAL: Duration = Duration::from_millis(10);
@@ -62,6 +65,9 @@ pub const STATUS_INTERFACE: &str = "streamline:encoder@1";
 #[serde(rename_all = "camelCase")]
 pub struct StreamConfig {
     pub encoder_id: String,
+    /// What the messages for the user call it. The webview has the name next to its config.
+    #[serde(skip)]
+    pub name: String,
     /// The webview has no choice yet, so what it sends is MP3.
     #[serde(skip)]
     pub format: StreamFormat,
@@ -69,6 +75,10 @@ pub struct StreamConfig {
     pub sample_rate: u32,
     /// 1 or 2.
     pub channels: u16,
+    /// The output that it hears: of the master, a bus, a node or a module. The master when it is left
+    /// out, and while that output isn't in the active layout.
+    #[serde(default = "Endpoint::master")]
+    pub input: Endpoint,
     pub host: String,
     pub port: u16,
     /// Whether the server speaks TLS (`https`). The server's certificate has to verify against
@@ -184,6 +194,10 @@ pub enum EncoderFieldError {
     /// 1 to 64 letters, digits, `:`, `.`, `_` or `-`: it names the encoder in the log and in health.
     InvalidEncoderId,
     MissingName,
+    /// Not an output that an encoder can hear.
+    InvalidInput,
+    /// It has sound that is for the DJ alone: the monitor, and a microphone before push-to-talk.
+    NotForAir,
 }
 
 /// The state of an encoder in the store, under `streamline:encoder@1` with the encoder id as the
@@ -218,6 +232,11 @@ pub struct EncoderStatusView {
     pub dropouts_net: u64,
     #[specta(type = Number)]
     pub buffered_seconds: f64,
+    /// The output that it hears now.
+    pub input: Endpoint,
+    /// Whether that is the master because the output that the user chose isn't there. The encoder goes
+    /// back to it by itself.
+    pub has_fallen_back: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
@@ -312,7 +331,7 @@ impl From<&CodecError> for EncoderFailure {
 }
 
 impl EncoderStatusView {
-    fn starting(bitrate_kbps: u32) -> Self {
+    fn starting(bitrate_kbps: u32, heard: &Heard) -> Self {
         Self {
             state: EncoderRunState::Connecting,
             last_error: None,
@@ -324,6 +343,8 @@ impl EncoderStatusView {
             dropouts_pcm: 0,
             dropouts_net: 0,
             buffered_seconds: 0.0,
+            input: heard.input.clone(),
+            has_fallen_back: heard.has_fallen_back,
         }
     }
 
@@ -361,14 +382,16 @@ fn codec_failure(status: &EncoderStatus) -> EncoderFailure {
     error.map_or(EncoderFailure::Codec, EncoderFailure::from)
 }
 
-/// The counts change twice a second, so only their latest value matters. The state, the last error
-/// and the bitrate change now and then, and every change has to arrive.
+/// The counts change twice a second, so only their latest value matters. The rest changes now
+/// and then, and every change has to arrive.
 fn status_schema() -> InterfaceSchema {
     InterfaceSchema::new()
         .field("state", FieldType::String)
         .field("lastError", FieldType::String)
         .field("hasBeenLive", FieldType::Bool)
         .field("bitrateKbps", FieldType::Number)
+        .field("input", FieldType::Json)
+        .field("hasFallenBack", FieldType::Bool)
         .live_field("bytes", FieldType::Number)
         .live_field("secondsEncoded", FieldType::Number)
         .live_field("listeners", FieldType::Number)
@@ -452,6 +475,13 @@ impl Running {
         self.unfinished_files.retain(|files| !files.is_finished());
         &mut self.unfinished_files
     }
+}
+
+/// The encoder of a start.
+struct StartingEncoder {
+    encoder_id: String,
+    name: String,
+    input: Endpoint,
 }
 
 struct RunningEncoder {
@@ -574,38 +604,21 @@ impl Encoders {
         self.start_with(config, entered, codec)
     }
 
-    /// Starts like `start`, and waits until the stream has its password: without one the answer is
-    /// `NoPassword`. Returns whether the encoder started. It did not when it was stopped while the
-    /// keychain waited on its unlock prompt.
-    pub async fn start_and_wait(
-        self: &Arc<Self>,
-        config: StreamConfig,
-        entered: Option<EnteredPassword>,
-    ) -> Result<bool, EncoderError> {
-        let encoders = Arc::clone(self);
-        let has_password = self
-            .runtime
-            .spawn_blocking(move || encoders.start(config, entered))
-            .await
-            .expect("the encoder work does not panic")?;
-        match has_password.await {
-            Ok(true) => Ok(true),
-            Ok(false) => Err(EncoderError::NoPassword),
-            Err(_) => Ok(false),
-        }
-    }
-
     fn start_with(
         self: &Arc<Self>,
         config: StreamConfig,
         entered: Option<EnteredPassword>,
         codec: Box<dyn Codec>,
     ) -> Result<oneshot::Receiver<bool>, EncoderError> {
-        let encoder_id = config.encoder_id.clone();
+        let starting = StartingEncoder {
+            encoder_id: config.encoder_id.clone(),
+            name: config.name.clone(),
+            input: config.input.clone(),
+        };
         let server = config.server();
         let (has_password, receiver) = oneshot::channel();
         self.launch(
-            &encoder_id,
+            starting,
             Some((server, entered)),
             |on_status| Encoder::start(codec, on_status),
             |run, bytes, entered_password| {
@@ -617,16 +630,17 @@ impl Encoders {
         Ok(receiver)
     }
 
-    /// Runs an encoder under this id, in place of the one that runs. `login` is the server of a
+    /// Runs this encoder, in place of the one that runs under its id. `login` is the server of a
     /// stream, and what the user entered for this start. `start_sink` gets the number of the run,
     /// for its reports, and the password that was entered for it.
     fn launch(
         self: &Arc<Self>,
-        encoder_id: &str,
+        starting: StartingEncoder,
         login: Option<Login>,
         start_encoder: impl FnOnce(OnStatus) -> io::Result<StartedEncoder>,
         start_sink: impl FnOnce(u64, ByteReader, Option<SecretString>) -> io::Result<Sink>,
     ) -> Result<(), EncoderError> {
+        let encoder_id = &starting.encoder_id.clone();
         if self.audio_engine.is_none() {
             return Err(EncoderError::NoEngine);
         }
@@ -654,12 +668,13 @@ impl Encoders {
         });
         let started = self.start_run(
             &mut running,
-            encoder_id,
+            starting,
             login,
             entered_password,
             start_encoder,
             start_sink,
         );
+        self.connect_taps();
         // Not before the start: a restart that showed "stopped" for a moment would have a button
         // that starts under a press that was meant to stop.
         if started.is_err()
@@ -674,12 +689,13 @@ impl Encoders {
     fn start_run(
         self: &Arc<Self>,
         running: &mut Running,
-        encoder_id: &str,
+        starting: StartingEncoder,
         login: Option<Login>,
         entered_password: Option<SecretString>,
         start_encoder: impl FnOnce(OnStatus) -> io::Result<StartedEncoder>,
         start_sink: impl FnOnce(u64, ByteReader, Option<SecretString>) -> io::Result<Sink>,
     ) -> Result<(), EncoderError> {
+        let encoder_id = starting.encoder_id.as_str();
         let audio_engine = self.audio_engine.as_ref().ok_or(EncoderError::NoEngine)?;
         let run = running.next_run;
         running.next_run += 1;
@@ -704,7 +720,8 @@ impl Encoders {
             }
         }))
         .map_err(failed)?;
-        let tap = audio_engine.add_tap(run).map_err(failed)?;
+        let tap = audio_engine.add_tap(run, starting.input.clone());
+        let (tap, heard) = tap.map_err(failed)?;
 
         let server = login.map(|(server, entered)| {
             if let Some(EnteredPassword {
@@ -718,7 +735,8 @@ impl Encoders {
             }
             server
         });
-        let status = EncoderStatusView::starting((bytes.bytes_per_second() / 125) as u32);
+        let bitrate_kbps = (bytes.bytes_per_second() / 125) as u32;
+        let status = EncoderStatusView::starting(bitrate_kbps, &heard.borrow());
         // Held until the run is in, so the first report of the sink waits for it.
         let mut runs = lock(&self.runs);
         let sink = match start_sink(run, bytes, entered_password.clone()) {
@@ -755,7 +773,18 @@ impl Encoders {
             },
         );
         tracing::info!(encoder_id, "encoder started");
+        self.runtime
+            .spawn(follow_input(Arc::downgrade(self), starting, run, heard));
         Ok(())
+    }
+
+    /// Has the encoder hear another output, if it runs. It fades over, and the encoder and its stream
+    /// or file go on. That blocks like [`AudioEngine::set_players`].
+    pub fn set_input(&self, encoder_id: &str, input: Endpoint) {
+        let running = self.lock().encoders.get(encoder_id).map(|it| it.run);
+        if let (Some(audio_engine), Some(run)) = (&self.audio_engine, running) {
+            audio_engine.set_tap_input(run, input);
+        }
     }
 
     /// Removes the tap of the run it stops, so a start of the same id that comes in between
@@ -768,6 +797,7 @@ impl Encoders {
                 Sink::Stream(_) => Vec::new(),
             };
             self.retire(encoder_id, stopped);
+            self.connect_taps();
             wait_for_files(&files);
         }
     }
@@ -809,6 +839,7 @@ impl Encoders {
         for (encoder_id, encoder) in stopped {
             self.retire(&encoder_id, encoder);
         }
+        self.connect_taps();
         let files = mem::take(self.lock().unfinished_files());
         wait_for_files(&files);
     }
@@ -822,6 +853,7 @@ impl Encoders {
         {
             drop(running);
             self.retire(encoder_id, stopped);
+            self.connect_taps();
             return true;
         }
         false
@@ -934,6 +966,17 @@ impl Encoders {
         self.store.remove(encoder_id, STATUS_INTERFACE);
     }
 
+    /// Has the engine go by the encoders that there are now. A new one gets the input that it couldn't
+    /// start with, and what was silent for one that is gone plays again. Nobody waits for it, as it
+    /// waits for the engine.
+    fn connect_taps(&self) {
+        if let Some(audio_engine) = self.audio_engine.clone() {
+            self.runtime
+                .spawn_blocking(move || audio_engine.connect_taps());
+        }
+    }
+
+    /// The caller goes on with `connect_taps`, once a new encoder has its tap.
     fn retire(&self, encoder_id: &str, encoder: RunningEncoder) {
         if let Some(audio_engine) = &self.audio_engine {
             audio_engine.remove_tap(encoder.run);
@@ -1030,6 +1073,19 @@ impl Encoders {
     }
 }
 
+/// Waits until the stream of a `start` has its password: without one the answer is `NoPassword`.
+/// Returns whether the encoder started. It did not when it was stopped while the keychain waited on its
+/// unlock prompt.
+pub async fn started_with_password(
+    has_password: oneshot::Receiver<bool>,
+) -> Result<bool, EncoderError> {
+    match has_password.await {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(EncoderError::NoPassword),
+        Err(_) => Ok(false),
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1103,6 +1159,36 @@ pub fn failed(err: impl ToString) -> EncoderError {
     }
 }
 
+/// Shows what the encoder hears for as long as it runs. The user gets to know it each time that what he
+/// chose for it is gone.
+async fn follow_input(
+    encoders: Weak<Encoders>,
+    starting: StartingEncoder,
+    run: u64,
+    mut heard: watch::Receiver<Heard>,
+) {
+    while heard.changed().await.is_ok() {
+        let Some(encoders) = encoders.upgrade() else {
+            return;
+        };
+        let heard = heard.borrow_and_update().clone();
+        if heard.has_fallen_back {
+            tracing::warn!(
+                encoder_id = starting.encoder_id,
+                "the encoder hears the master, as its input isn't there"
+            );
+            let fell_back = Toast::warning("encoder_input_missing");
+            encoders
+                .toasts
+                .raise(fell_back.param("name", starting.name.clone()));
+        }
+        encoders.report(&starting.encoder_id, run, |current| {
+            current.status.input = heard.input;
+            current.status.has_fallen_back = heard.has_fallen_back;
+        });
+    }
+}
+
 /// Moves the blocks on the tap into the encoder's PCM ring, interleaved.
 async fn pump(mut tap: TapReader, mut pcm: PcmWriter, tap_dropped_blocks: Arc<AtomicU64>) {
     let mut interleaved = [0.0; BLOCK_FRAMES * CHANNELS];
@@ -1161,6 +1247,11 @@ fn check(row: &EncoderConfig) -> Result<(), EncoderError> {
     }
 }
 
+/// What the row says that the encoder hears. The master when that can't be read.
+pub fn encoder_input(row: &EncoderConfig) -> Endpoint {
+    read_port(row.input.clone()).unwrap_or_else(Endpoint::master)
+}
+
 /// The row of `config` in the `encoder_configs` table.
 pub fn encoder_config(config: &StreamConfig, name: String) -> EncoderConfig {
     EncoderConfig {
@@ -1171,6 +1262,7 @@ pub fn encoder_config(config: &StreamConfig, name: String) -> EncoderConfig {
         bitrate_kbps: config.bitrate_kbps,
         sample_rate: config.sample_rate,
         channels: config.channels,
+        input: port_row(&config.input),
         host: Some(config.host.clone()),
         port: Some(config.port),
         tls: config.tls,
@@ -1212,7 +1304,22 @@ fn invalid_row_fields(row: &EncoderConfig) -> Vec<InvalidField> {
             error: FieldError::Config(error),
         }));
     }
+    if let Some(error) = input_error(&encoder_input(row)) {
+        fields.push(encoder_field("input", error));
+    }
     fields
+}
+
+/// What is wrong with a port as the input of an encoder. This knows no windows: which module one has is
+/// up to the caller.
+fn input_error(input: &Endpoint) -> Option<EncoderFieldError> {
+    match &input.node {
+        NodeId::Host(HostNode::Monitor) => Some(EncoderFieldError::NotForAir),
+        NodeId::Host(_) | NodeId::Utility(_) if input.port != OUT => {
+            Some(EncoderFieldError::InvalidInput)
+        }
+        NodeId::Host(_) | NodeId::Utility(_) | NodeId::Module(_) => None,
+    }
 }
 
 pub fn encoder_field(field: &str, error: EncoderFieldError) -> InvalidField {
@@ -1246,14 +1353,16 @@ mod tests {
     use std::time::Instant;
 
     use serde_json::{Value, json};
+    use streamline_core::routing::{Edge, IN, Origin, Routing, SELF_MONITOR, TargetKind};
     use streamline_core::secrets::{Keychain, KeychainError};
     use streamline_core::store::{Store, StoreMessage, Subscription};
     use streamline_encode::Setbacks;
     use streamline_test_ffmpeg::Fake;
 
     use super::*;
+    use crate::microphones::{MicrophoneSettings, MicrophoneWindow};
     use crate::test_host::{
-        HACKME_HEADER, SOURCE_TIMEOUT, config, entered, fake_icecast, host, host_with,
+        HACKME_HEADER, Host, SOURCE_TIMEOUT, config, entered, fake_icecast, host, host_with,
         host_with_aac, host_with_keychain, open_toasts, server, snapshot, status,
     };
 
@@ -1479,18 +1588,18 @@ mod tests {
     }
 
     #[test]
-    fn the_too_many_toast_has_its_text_in_every_language() {
+    fn every_toast_has_its_text_in_every_language() {
         for messages in [
             include_str!("../../../apps/desktop/ui/messages/en.json"),
             include_str!("../../../apps/desktop/ui/messages/nl.json"),
         ] {
             let messages: Value = serde_json::from_str(messages).unwrap();
-            assert!(
-                messages["encoders_too_many"]
-                    .as_str()
-                    .unwrap()
-                    .contains("{max}")
-            );
+            for (key, param) in [
+                ("encoders_too_many", "{max}"),
+                ("encoder_input_missing", "{name}"),
+            ] {
+                assert!(messages[key].as_str().unwrap().contains(param));
+            }
         }
     }
 
@@ -1721,7 +1830,7 @@ mod tests {
             last_error: None,
             gap_bytes: 0,
         };
-        let mut view = EncoderStatusView::starting(128);
+        let mut view = EncoderStatusView::starting(128, &Heard::chosen(Endpoint::master()));
         view.fail(EncoderFailure::AacMissing);
 
         view.record_stream(&live, true);
@@ -2419,8 +2528,212 @@ mod tests {
         };
         assert_eq!(
             Value::Object(changes.clone()),
-            json!({"state": "connecting", "lastError": null, "hasBeenLive": false, "bitrateKbps": 128})
+            json!({
+                "state": "connecting",
+                "lastError": null,
+                "hasBeenLive": false,
+                "bitrateKbps": 128,
+                "input": {"node": "host:master", "port": "out"},
+                "hasFallenBack": false,
+            })
         );
+    }
+
+    fn with_talk() -> Routing {
+        Routing {
+            buses: vec!["talk".parse().unwrap()],
+            ..Routing::default()
+        }
+    }
+
+    /// The encoder `main`, which hears the bus of `with_talk`.
+    fn on_talk(port: u16) -> StreamConfig {
+        StreamConfig {
+            name: "Talk only".to_owned(),
+            input: Endpoint::new("bus:talk".parse().unwrap(), OUT),
+            ..config(port, "/live")
+        }
+    }
+
+    fn hears(host: &Host, node: &str, has_fallen_back: bool) -> bool {
+        let status = status(&host.store, "main");
+        status["input"] == json!({"node": node, "port": "out"})
+            && status["hasFallenBack"] == has_fallen_back
+    }
+
+    /// How many toasts are open, which all say that the input of the encoder isn't there.
+    fn missing_toasts(host: &Host) -> usize {
+        let toasts = open_toasts(&host.store);
+        let toasts = toasts.as_array().unwrap();
+        for toast in toasts {
+            assert_eq!(toast["messageKey"], "encoder_input_missing");
+            assert_eq!(toast["kind"], "warning");
+            assert_eq!(toast["params"], json!({"name": "Talk only"}));
+        }
+        toasts.len()
+    }
+
+    #[test]
+    fn an_encoder_whose_input_goes_streams_the_master_until_it_is_back() {
+        let host = host();
+        let audio_engine = host.audio_engine.as_deref().unwrap();
+        audio_engine.set_players(Vec::new(), &with_talk());
+        host.store_password(host.port, "hackme");
+        host.start(on_talk(host.port)).unwrap();
+        let mut source = host.next_source();
+        wait_until("the stream", || {
+            status(&host.store, "main")["state"] == "live"
+        });
+        assert!(hears(&host, "bus:talk", false));
+        assert_eq!(missing_toasts(&host), 0);
+
+        for losses in 1..=2 {
+            audio_engine.set_players(Vec::new(), &Routing::default());
+            wait_until("the master", || hears(&host, "host:master", true));
+            wait_until("the toast", || missing_toasts(&host) == losses);
+            // Another change of the layout is no new loss.
+            audio_engine.set_players(Vec::new(), &Routing::default());
+
+            audio_engine.set_players(Vec::new(), &with_talk());
+            wait_until("the bus", || hears(&host, "bus:talk", false));
+            assert_eq!(missing_toasts(&host), losses);
+        }
+
+        // It is still the same stream, of the same encoder.
+        source.read(1_000);
+        assert_eq!(status(&host.store, "main")["state"], "live");
+        assert_eq!(status(&host.store, "main")["dropoutsPcm"], 0);
+        assert!(host.no_source_within(Duration::from_millis(100)));
+        assert_eq!(host.tap_ids(), [0]);
+    }
+
+    #[test]
+    fn an_encoder_that_starts_without_its_input_streams_the_master_and_says_so() {
+        let host = host();
+        host.store_password(host.port, "hackme");
+
+        host.start(on_talk(host.port)).unwrap();
+
+        host.next_source().read(4);
+        wait_until("the notice", || missing_toasts(&host) == 1);
+        wait_until("the master", || hears(&host, "host:master", true));
+        host.audio_engine
+            .as_deref()
+            .unwrap()
+            .set_players(Vec::new(), &with_talk());
+        wait_until("the bus", || hears(&host, "bus:talk", false));
+    }
+
+    #[test]
+    fn a_running_encoder_takes_another_input_and_its_stream_goes_on() {
+        let host = host();
+        let audio_engine = host.audio_engine.as_deref().unwrap();
+        audio_engine.set_players(Vec::new(), &with_talk());
+        host.store_password(host.port, "hackme");
+        host.start(config(host.port, "/live")).unwrap();
+        let mut source = host.next_source();
+        assert!(hears(&host, "host:master", false));
+
+        for input in ["bus:talk", "host:master"] {
+            let port = Endpoint::new(input.parse().unwrap(), OUT);
+            host.encoders.set_input("main", port);
+            wait_until(input, || hears(&host, input, false));
+        }
+        host.encoders.set_input("other", Endpoint::master());
+
+        source.read(1_000);
+        assert!(host.no_source_within(Duration::from_millis(100)));
+        assert_eq!(open_toasts(&host.store), json!([]));
+        assert_eq!(host.tap_ids(), [0]);
+    }
+
+    /// While an encoder hears the bus, the DJ doesn't hear himself through that.
+    #[test]
+    fn the_dj_hears_himself_again_once_no_encoder_hears_him() {
+        let host = host();
+        let audio_engine = host.audio_engine.as_deref().unwrap();
+        audio_engine.microphones().follow(vec![MicrophoneWindow {
+            id: "mic".to_owned(),
+            settings: MicrophoneSettings::default(),
+        }]);
+        let self_monitor = Edge {
+            from: Endpoint::new("mic".parse().unwrap(), SELF_MONITOR),
+            to: Endpoint::new("bus:talk".parse().unwrap(), IN),
+            origin: Origin::Manual,
+            target_kind: TargetKind::Input,
+        };
+        let mut routing = with_talk();
+        routing.edges.push(self_monitor.clone());
+        audio_engine.set_players(Vec::new(), &routing);
+        let hears_himself = || audio_engine.has_connection(&self_monitor);
+        assert!(hears_himself());
+        // It answers no stream before the test does.
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        host.store_password(port, "hackme");
+        let encoders = &host.encoders;
+
+        let refuse = || {
+            let (mut stream, _) = server.accept().unwrap();
+            BufReader::new(&stream)
+                .read_line(&mut String::new())
+                .unwrap();
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n")
+                .unwrap();
+        };
+        let fail_to_restart = || {
+            let starting = StartingEncoder {
+                encoder_id: "main".to_owned(),
+                name: String::new(),
+                input: Endpoint::master(),
+            };
+            let no_thread = |_: OnStatus| Err(io::Error::other("no thread"));
+            let failed = encoders.launch(starting, None, no_thread, |_, _, _| unreachable!());
+            assert!(failed.is_err());
+        };
+        let ways: [(&str, &dyn Fn()); 5] = [
+            ("it is refused", &refuse),
+            ("the user stops it", &|| encoders.stop("main")),
+            ("it starts again on the master", &|| {
+                host.start(config(port, "/live")).unwrap();
+            }),
+            ("it does not start again", &fail_to_restart),
+            ("the encoders are turned off", &|| {
+                encoders.set_enabled(false)
+            }),
+        ];
+        for (way, end) in ways {
+            host.start(on_talk(port)).unwrap();
+            wait_until("the bus", || hears(&host, "bus:talk", false));
+            assert!(!hears_himself(), "{way}");
+
+            end();
+
+            wait_until(way, hears_himself);
+        }
+    }
+
+    #[test]
+    fn an_encoder_can_not_hear_the_monitor_or_what_is_no_output() {
+        for (node, port, error) in [
+            ("host:monitor", "out", Some("notForAir")),
+            ("bus:talk", "in", Some("invalidInput")),
+            ("node:duck", "sidechain", Some("invalidInput")),
+            ("host:master", "out", None),
+            ("bus:talk", "out", None),
+            ("node:gain", "out", None),
+            ("window-1", "wet", None),
+        ] {
+            let input = Endpoint::new(node.parse().unwrap(), port);
+            let config = StreamConfig {
+                input,
+                ..config(8000, "/live")
+            };
+            let fields = serde_json::to_value(invalid_fields(&config)).unwrap();
+            let expected = error.map(|kind| json!([{"field": "input", "error": {"kind": kind}}]));
+            assert_eq!(fields, expected.unwrap_or(json!([])), "{node}#{port}");
+        }
     }
 
     #[test]
@@ -2461,8 +2774,13 @@ mod tests {
         host.store_password(port, "hackme");
         host.start(config(port, "/live")).unwrap();
 
+        let starting = StartingEncoder {
+            encoder_id: "main".to_owned(),
+            name: String::new(),
+            input: Endpoint::master(),
+        };
         let failed = host.encoders.launch(
-            "main",
+            starting,
             None,
             |_| Err(io::Error::other("no thread")),
             |_, _, _| unreachable!("there is no encoder"),

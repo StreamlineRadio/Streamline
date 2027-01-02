@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-use crate::{migrate, open, open_with, secrets, song_id, songs};
+use crate::{encoder_configs, migrate, open, open_with, secrets, song_id, songs};
 
 fn test_db() -> (TempDir, Connection) {
     let dir = tempfile::tempdir().unwrap();
@@ -122,6 +122,28 @@ fn v3_adds_the_tls_flag_to_encoder_configs_and_it_starts_off() {
         )
         .unwrap();
     assert!(!tls);
+}
+
+#[test]
+fn v16_leaves_the_encoders_of_before_it_on_the_master() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streamline.db");
+    let before = open_with(&path, |conn| migrate::migrate_up_to(conn, 15)).unwrap();
+    before
+        .execute(
+            "INSERT INTO encoder_configs (id, name, type, format) VALUES ('main', 'Main', 'icecast', 'mp3')",
+            [],
+        )
+        .unwrap();
+    drop(before);
+
+    let conn = open(&path).unwrap();
+
+    let input = encoder_configs::get(&conn, "main").unwrap().unwrap().input;
+    assert_eq!(
+        (input.node.as_str(), input.port.as_str()),
+        ("host:master", "out")
+    );
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! The buses of the host: nodes of the graph that a connection can go to by name, see `HostNode`.
-//! The encoders read the master, and the Local Outputs play the monitor unless the user connects
+//! The encoders read the master, and the Local Outputs play the monitor, unless the user connects
 //! them to something else. What goes to one of them is not in the other. A named bus only adds up
 //! what goes into it, for other nodes and for encoders.
 

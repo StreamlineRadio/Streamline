@@ -227,8 +227,9 @@ pub mod master {
 
     pub const INTERFACE: &str = "streamline:master@1";
 
-    /// The mix that every encoder gets. What this computer plays is another mix, the monitor. It has one
-    /// instance, `master`, which is always there, and no commands and no events.
+    /// The mix that an encoder gets, unless the user picks another input for it. What this computer plays
+    /// is another mix, the monitor. It has one instance, `master`, which is always there, and no commands
+    /// and no events.
     ///
     /// A field that isn't there is `None`, `false`, 0 or empty.
     #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

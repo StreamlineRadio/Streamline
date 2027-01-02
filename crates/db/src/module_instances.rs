@@ -52,6 +52,17 @@ pub fn layout_of(conn: &Connection, instance_id: &str) -> Result<Option<String>,
         .optional()?)
 }
 
+/// The module of an instance, in whatever layout that is.
+pub fn module_of(conn: &Connection, instance_id: &str) -> Result<Option<String>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT module_id FROM module_instances WHERE id = ?1",
+            [instance_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// Replaces every instance of a layout with `instances`. Run it inside a transaction, as
 /// the writer does, so readers never see the layout half replaced.
 pub fn replace(
@@ -205,13 +216,15 @@ mod tests {
     }
 
     #[test]
-    fn layout_of_finds_the_layout_that_owns_an_instance() {
+    fn an_instance_is_found_with_its_layout_and_its_module() {
         let (_dir, conn) = test_db();
         save_layout(&conn, "main");
         replace(&conn, "main", &[instance("deck-a", "deck")]).unwrap();
 
         assert_eq!(layout_of(&conn, "deck-a").unwrap().as_deref(), Some("main"));
         assert_eq!(layout_of(&conn, "deck-b").unwrap(), None);
+        assert_eq!(module_of(&conn, "deck-a").unwrap().as_deref(), Some("deck"));
+        assert_eq!(module_of(&conn, "deck-b").unwrap(), None);
     }
 
     #[test]

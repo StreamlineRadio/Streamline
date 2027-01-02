@@ -282,6 +282,7 @@ fn check_file(encoder_config: &EncoderConfig, errors: &mut Vec<ConfigError>) {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use streamline_db::routing::Port;
 
     use super::*;
     use crate::{
@@ -299,6 +300,10 @@ mod tests {
             bitrate_kbps: 128,
             sample_rate: 44_100,
             channels: 2,
+            input: Port {
+                node: "host:master".to_string(),
+                port: "out".to_string(),
+            },
             host: Some("localhost".to_string()),
             port: Some(8000),
             tls: false,

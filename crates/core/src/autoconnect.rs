@@ -105,8 +105,9 @@ pub enum WaitingReason {
     Taken,
     /// The sound would go round.
     Loop,
-    /// The monitor would go to the master. Only the user does that.
-    MonitorToMaster,
+    /// The monitor would get on air: to the master, or to what an encoder hears. Only the user does
+    /// that.
+    MonitorOnAir,
 }
 
 /// The ports that ask for more than they have now.
@@ -135,12 +136,14 @@ pub fn moved<'a>(before: &[AutomaticPort], now: &'a [AutomaticPort]) -> Vec<&'a 
 
 /// Gives the connections of `routing`, which are those that the user made, and with them the ones that
 /// the app makes. `earlier` has those that the app made before. They only count for a module that
-/// was never read here: nobody knows its ports, so what was connected to it stays.
+/// was never read here: nobody knows its ports, so what was connected to it stays. `encoder_inputs` are
+/// the nodes that an encoder hears.
 pub(crate) fn connect(
     routing: &Routing,
     earlier: &[Edge],
     windows: &[ModuleInstance],
     plugins: &Plugins,
+    encoder_inputs: &[NodeId],
 ) -> (Vec<Edge>, Vec<AutomaticPort>) {
     let modules = modules(windows, plugins, earlier);
     let manual_ports = routing.manual_ports.iter();
@@ -151,12 +154,14 @@ pub(crate) fn connect(
             .filter(|port| matches!(port.node, NodeId::Module(_)))
             .collect(),
         connections: Connections::default(),
-        user_sends_monitor_to_master: false,
+        without_monitor: Vec::new(),
     };
     for edge in &routing.edges {
         connector.connections.add(edge.clone());
     }
-    connector.user_sends_monitor_to_master = connector.connections.is_heard_in(&MONITOR, &MASTER);
+    let on_air = encoder_inputs.iter().chain([&MASTER]);
+    let without_monitor = on_air.filter(|node| !connector.connections.is_heard_in(&MONITOR, node));
+    connector.without_monitor = without_monitor.collect();
     let is_unknown = |node: &NodeId| {
         let mut modules = modules.iter();
         modules.any(|module| module.node == *node && module.ports.is_none())
@@ -333,8 +338,9 @@ struct Connector<'a> {
     /// Those of modules. A node of the app takes any connection.
     manual_ports: HashSet<&'a Endpoint>,
     connections: Connections,
-    /// By hand alone. Only then the app may do it too.
-    user_sends_monitor_to_master: bool,
+    /// The nodes that are on air, without those that the user sends the monitor to by hand. The app may
+    /// only do that where he does.
+    without_monitor: Vec<&'a NodeId>,
 }
 
 impl Connector<'_> {
@@ -504,8 +510,8 @@ impl Connector<'_> {
     }
 
     /// Adds the connection, unless a port of it is one that the user connected, or it makes a loop or
-    /// takes the monitor to the master. An output that names nothing goes to the monitor, and may never
-    /// be on the stream because of a plugin that listens there.
+    /// takes the monitor on air. An output that names nothing goes to the monitor, and may never be on
+    /// the stream because of a plugin that listens there.
     fn make(&mut self, edge: Edge) -> Result<(), WaitingReason> {
         if [&edge.from, &edge.to]
             .iter()
@@ -516,12 +522,12 @@ impl Connector<'_> {
         if self.connections.makes_loop(&edge) {
             return Err(WaitingReason::Loop);
         }
-        if !self.user_sends_monitor_to_master
-            && edge.target_kind == TargetKind::Input
+        let mut without_monitor = self.without_monitor.iter();
+        if edge.target_kind == TargetKind::Input
             && self.connections.is_heard_in(&MONITOR, &edge.from.node)
-            && self.connections.is_heard_in(&edge.to.node, &MASTER)
+            && without_monitor.any(|node| self.connections.is_heard_in(&edge.to.node, node))
         {
-            return Err(WaitingReason::MonitorToMaster);
+            return Err(WaitingReason::MonitorOnAir);
         }
         self.connections.add(edge);
         Ok(())
@@ -618,6 +624,7 @@ mod tests {
     struct Studio {
         windows: Vec<ModuleInstance>,
         plugins: Plugins,
+        encoder_inputs: Vec<NodeId>,
         routing: Routing,
     }
 
@@ -691,14 +698,20 @@ mod tests {
         }
 
         fn settle(&mut self) -> Vec<AutomaticPort> {
-            let ports = self.routing.settle(&self.windows, &self.plugins);
+            let ports = self
+                .routing
+                .settle(&self.windows, &self.plugins, &self.encoder_inputs);
             assert_eq!(self.routing.check(), Ok(()));
             let edges = self.routing.edges.iter();
             let (by_hand, by_app): (Vec<&Edge>, Vec<&Edge>) =
                 edges.partition(|edge| edge.origin == Origin::Manual);
-            if !monitor_leads_to_master(&by_hand) {
-                let everything = [by_hand, by_app].concat();
-                assert!(!monitor_leads_to_master(&everything), "{everything:?}");
+            let everything = [by_hand.clone(), by_app].concat();
+            for node in self.encoder_inputs.iter().chain([&MASTER]) {
+                let is_by_hand = leads_to(&MONITOR, node, &by_hand);
+                assert!(
+                    is_by_hand || !leads_to(&MONITOR, node, &everything),
+                    "{node}: {everything:?}"
+                );
             }
             ports
         }
@@ -725,8 +738,7 @@ mod tests {
     }
 
     fn monitor_leads_to_master(edges: &[&Edge]) -> bool {
-        let [monitor, master] = [HostNode::Monitor, HostNode::Master].map(NodeId::Host);
-        leads_to(&monitor, &master, edges)
+        leads_to(&MONITOR, &MASTER, edges)
     }
 
     fn plugin(kind: &str, implements: &str, ports: &str) -> PluginPorts {
@@ -1255,7 +1267,7 @@ mod tests {
             studio.assert_connected(&["host:monitor → tap", "jingles → host:monitor"]);
             assert_eq!(
                 studio.waiting(),
-                ["tap: host:master MonitorToMaster", "tap: host:monitor Loop"]
+                ["tap: host:master MonitorOnAir", "tap: host:monitor Loop"]
             );
         }
 
@@ -1263,7 +1275,7 @@ mod tests {
         let out_first = out("\"host:master\"") + HEARS_THE_MONITOR;
         let mut studio = with_a_tap(&[("tap", TAP), ("jingles", JINGLES)]).with(TAP, &out_first);
         studio.assert_connected(&["tap → host:master", "jingles → host:monitor"]);
-        assert_eq!(studio.waiting(), ["tap: host:monitor MonitorToMaster"]);
+        assert_eq!(studio.waiting(), ["tap: host:monitor MonitorOnAir"]);
     }
 
     #[test]
@@ -1290,7 +1302,7 @@ mod tests {
         assert_eq!(
             studio.waiting(),
             [
-                "listener: host:master MonitorToMaster",
+                "listener: host:master MonitorOnAir",
                 "listener: host:monitor Loop"
             ]
         );
@@ -1303,10 +1315,7 @@ mod tests {
         ]);
         assert_eq!(
             studio.waiting(),
-            [
-                "sender: bus:cue MonitorToMaster",
-                "sender: host:monitor Loop"
-            ]
+            ["sender: bus:cue MonitorOnAir", "sender: host:monitor Loop"]
         );
     }
 
@@ -1347,12 +1356,12 @@ mod tests {
             (
                 "tap",
                 "host:master",
-                &["tap: host:monitor MonitorToMaster"][..],
+                &["tap: host:monitor MonitorOnAir"][..],
             ),
             (
                 "host:monitor",
                 "tap",
-                &["tap: host:master MonitorToMaster", "tap: host:monitor Loop"],
+                &["tap: host:master MonitorOnAir", "tap: host:monitor Loop"],
             ),
         ] {
             let mut studio = with_a_tap(&[("jingles", JINGLES), ("tap", TAP)]);
@@ -1376,6 +1385,58 @@ mod tests {
         assert_eq!(studio.waiting(), [""; 0]);
     }
 
+    #[test]
+    fn what_an_encoder_hears_does_not_get_the_monitor_through_a_plugin() {
+        const SENDER: &str = "com.alice.sender";
+        let to_bus = HEARS_THE_MONITOR.to_owned() + &out("\"bus:cue\"");
+        let sender = || {
+            let mut studio = Studio::new(&[("sender", SENDER), ("jingles", JINGLES)])
+                .with(SENDER, &to_bus)
+                .with(JINGLES, PLAIN_OUT);
+            studio.routing.buses = vec!["cue".parse().unwrap()];
+            studio
+        };
+        let connected = ["host:monitor → sender", "sender → bus:cue"];
+        let mut studio = sender();
+        studio.assert_connected(&[connected[0], connected[1], "jingles → host:monitor"]);
+
+        // The encoder hears the bus after the plugin, or the plugin itself.
+        studio.encoder_inputs = vec!["bus:cue".parse().unwrap()];
+        studio.assert_connected(&[connected[0], "jingles → host:monitor"]);
+        assert_eq!(
+            studio.waiting(),
+            ["sender: bus:cue MonitorOnAir", "sender: host:monitor Loop"]
+        );
+        studio.encoder_inputs = vec!["sender".parse().unwrap()];
+        studio.assert_connected(&[connected[1], "jingles → host:monitor"]);
+        assert_eq!(studio.waiting(), ["sender: host:monitor MonitorOnAir"]);
+
+        // One that hears something else doesn't matter.
+        studio.encoder_inputs = vec!["jingles".parse().unwrap(), MASTER];
+        studio.assert_connected(&[connected[0], connected[1], "jingles → host:monitor"]);
+        assert_eq!(studio.waiting(), [""; 0]);
+    }
+
+    #[test]
+    fn only_the_user_takes_the_monitor_to_an_encoder_and_that_opens_no_way_to_the_master() {
+        let mut studio = with_a_tap(&[("tap", TAP), ("second", TAP), ("jingles", JINGLES)]);
+        studio.encoder_inputs = vec!["tap".parse().unwrap()];
+        studio.assert_connected(&[
+            "tap → host:master",
+            "host:monitor → second",
+            "jingles → host:monitor",
+        ]);
+
+        studio.take_over("host:monitor", "tap");
+        studio.assert_connected(&[
+            "host:monitor → tap",
+            "host:monitor → second",
+            "jingles → host:monitor",
+        ]);
+        let of_tap = "tap: host:master MonitorOnAir";
+        assert!(studio.waiting().contains(&of_tap.to_owned()));
+    }
+
     const DUCKER: &str = "com.alice.ducker";
 
     #[test]
@@ -1394,7 +1455,7 @@ mod tests {
         ]);
         assert_eq!(
             studio.waiting(),
-            ["tap: host:master MonitorToMaster", "tap: host:monitor Loop"]
+            ["tap: host:master MonitorOnAir", "tap: host:monitor Loop"]
         );
     }
 
@@ -1568,6 +1629,12 @@ mod tests {
                 || studio.routing.manual_ports.contains(&edge.to)
         });
         connect_some_by_hand(&mut studio, dice);
+        // What goes into a Local Output comes out of it for nobody else, so no encoder hears it.
+        let windows = studio.windows.iter();
+        let windows = windows.filter(|window| window.module_id != LOCAL_OUTPUT_MODULE_ID);
+        let nodes = windows.map(|window| NodeId::Module(window.id.clone()));
+        let nodes = nodes.chain(["bus:cue".parse().unwrap()]);
+        studio.encoder_inputs = nodes.filter(|_| dice.below(8) == 0).collect();
         studio
     }
 
@@ -1616,10 +1683,11 @@ mod tests {
     }
 
     fn all_ports(studio: &Studio) -> Vec<Endpoint> {
-        let ports = studio
-            .routing
-            .clone()
-            .settle(&studio.windows, &studio.plugins);
+        let ports =
+            studio
+                .routing
+                .clone()
+                .settle(&studio.windows, &studio.plugins, &studio.encoder_inputs);
         ports.into_iter().map(|port| port.port).collect()
     }
 
@@ -1640,13 +1708,16 @@ mod tests {
                 .count();
             let reasons = ports.iter().flat_map(|port| &port.waits_for);
             kept_off_the_master += reasons
-                .filter(|it| it.reason == WaitingReason::MonitorToMaster)
+                .filter(|it| it.reason == WaitingReason::MonitorOnAir)
                 .count();
 
             // The windows open in any order, each at its place in the layout, some that don't stay come
             // in between, and the plugins get read in any order.
             let mut one_by_one = Studio::default();
             one_by_one.routing.buses.clone_from(&by_hand.buses);
+            one_by_one
+                .encoder_inputs
+                .clone_from(&at_once.encoder_inputs);
             let mut steps: Vec<Option<usize>> = (0..at_once.windows.len()).map(Some).collect();
             steps.extend([None; 4]);
             let mut here: Vec<bool> = vec![false; at_once.windows.len()];

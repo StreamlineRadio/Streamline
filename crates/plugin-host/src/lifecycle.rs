@@ -2166,6 +2166,8 @@ releaseCommand = "pause"
         lifecycle: Arc<ModuleLifecycle>,
         /// Every permit lets one call through the gate.
         gate: Arc<Semaphore>,
+        /// Every permit turns one call away at the gate, which ends its module.
+        turned_away: Arc<Semaphore>,
         /// Has a permit for every call that came to the gate.
         at_gate: Arc<Semaphore>,
         tasks: tokio::runtime::Runtime,
@@ -2198,6 +2200,7 @@ releaseCommand = "pause"
                 .build()
                 .unwrap();
             let gate = Arc::new(Semaphore::new(0));
+            let turned_away = Arc::new(Semaphore::new(0));
             let at_gate = Arc::new(Semaphore::new(0));
             let database = folder.path().join("streamline.db");
             let writer = Writer::spawn(streamline_db::open(&database).unwrap());
@@ -2213,7 +2216,7 @@ releaseCommand = "pause"
                 db_writer: Arc::new(writer),
                 language: "en".to_owned(),
                 folders: Arc::new(Folders::new(folder.path().join("plugin-data"), |_| None)),
-                host_functions: peer_gate(&gate, &at_gate, waits_at_start),
+                host_functions: peer_gate(&gate, &turned_away, &at_gate, waits_at_start),
             };
             let conn = streamline_db::open(&database).unwrap();
             let lifecycle = ModuleLifecycle::with_limits(parts, &conn, limits).unwrap();
@@ -2224,6 +2227,7 @@ releaseCommand = "pause"
                 uis,
                 lifecycle,
                 gate,
+                turned_away,
                 at_gate,
                 tasks,
             }
@@ -2539,18 +2543,27 @@ defaultSize = { width = 480, height = 320 }
 
     fn peer_gate(
         gate: &Arc<Semaphore>,
+        turned_away: &Arc<Semaphore>,
         at_gate: &Arc<Semaphore>,
         waits_at_start: bool,
     ) -> Arc<HostFunctions> {
-        let (gate, at_gate) = (Arc::clone(gate), Arc::clone(at_gate));
+        let [gate, turned_away, at_gate] = [gate, turned_away, at_gate].map(Arc::clone);
         Arc::new(move |linker| {
-            let (gate, at_gate) = (Arc::clone(&gate), Arc::clone(&at_gate));
+            let [gate, turned_away, at_gate] = [&gate, &turned_away, &at_gate].map(Arc::clone);
             let pass_gate = move || {
                 at_gate.add_permits(1);
-                let gate = Arc::clone(&gate);
+                let [gate, turned_away] = [&gate, &turned_away].map(Arc::clone);
                 async move {
-                    gate.acquire().await?.forget();
-                    wasmtime::Result::Ok(())
+                    tokio::select! {
+                        permit = gate.acquire() => {
+                            permit?.forget();
+                            wasmtime::Result::Ok(())
+                        }
+                        permit = turned_away.acquire() => {
+                            permit?.forget();
+                            Err(wasmtime::Error::msg("turned away at the gate"))
+                        }
+                    }
                 }
             };
             let pass_at_start = pass_gate.clone();
@@ -2865,6 +2878,9 @@ defaultSize = { width = 480, height = 320 }
             let replaced = scope.spawn(|| rig.lifecycle.replace(plugin, package));
             rig.until_at_gate();
             rig.until_at_gate();
+            // They can be there before the store says that the old version is gone.
+            rig.until("a", STARTING);
+            rig.until("b", STARTING);
             meanwhile();
             replaced.join().unwrap()
         })
@@ -2872,11 +2888,7 @@ defaultSize = { width = 480, height = 320 }
 
     /// Runs the first version in the windows a and b, whose names b has one of.
     fn before_the_update(manifest: &str) -> Rig {
-        let limits = TimeLimits {
-            start: Duration::from_secs(3),
-            ..TIME_LIMITS
-        };
-        let rig = Rig::in_folder(tempfile::tempdir().unwrap(), limits, true);
+        let rig = Rig::in_folder(tempfile::tempdir().unwrap(), TIME_LIMITS, true);
         rig.save_layout(&["a", "b"]);
         rig.lifecycle.installed([rig.package(manifest, PEER_WASM)]);
         rig.follow(&[("a", JINGLES), ("b", JINGLES)]);
@@ -2924,9 +2936,13 @@ defaultSize = { width = 480, height = 320 }
                 assert_eq!(named, Ok("Headphones".to_owned()));
                 // The app can stop half-way, and then the old version is there again.
                 rig.assert_saved(&[("b", "Old")]);
+                rig.turned_away.add_permits(1);
             });
 
-            assert!(refused.is_err());
+            assert!(matches!(
+                refused,
+                Err(UpdateError::DoesNotRun(StopReason::Crashed))
+            ));
             assert_eq!(rig.window_name("a"), "Main");
             assert_eq!(rig.window_name("b"), "Old");
             rig.gate.add_permits(2);
@@ -3223,11 +3239,14 @@ defaultSize = { width = 480, height = 320 }
         rig.until_at_gate();
         rig.until("a", stopped("hung"));
 
-        rig.lifecycle.load_again("a");
-        rig.until_at_gate();
-        rig.gate.add_permits(1);
-
-        rig.until("a", RUNNING);
+        // A busy computer can take longer than this limit, and that is no part of the test.
+        rig.gate.add_permits(Semaphore::MAX_PERMITS);
+        let deadline = Instant::now() + WAIT;
+        while rig.state("a") != Some(("running".to_owned(), None)) {
+            assert!(Instant::now() < deadline, "it doesn't start any more");
+            rig.lifecycle.load_again("a");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

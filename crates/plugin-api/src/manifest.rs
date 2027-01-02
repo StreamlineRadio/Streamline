@@ -198,16 +198,21 @@ pub fn check_actions(actions: &[Action]) -> Result<(), String> {
     check_unique("actions", actions.iter().map(|action| &action.id))?;
     let of_the_app = interfaces::all();
     for action in actions {
-        let interface = &action.interface;
-        let known = of_the_app.iter().find(|(it, _)| it == interface);
-        let mut commands = action.commands();
-        if let Some((_, schema)) = known
-            && let Some(command) = commands.find(|command| !schema.has_command(command))
-        {
-            return Err(format!(
-                "the action {}: {interface} has no command `{command}`",
-                action.id
-            ));
+        let Action { id, interface, .. } = action;
+        let Some((_, schema)) = of_the_app.iter().find(|(it, _)| it == interface) else {
+            continue;
+        };
+        for command in action.commands() {
+            if !schema.has_command(command) {
+                return Err(format!(
+                    "the action {id}: {interface} has no command `{command}`"
+                ));
+            }
+            if interfaces::needs_arguments(interface, command) {
+                return Err(format!(
+                    "the action {id}: `{command}` of {interface} needs arguments, and a key gives none"
+                ));
+            }
         }
     }
     Ok(())
@@ -639,6 +644,14 @@ impl Manifest {
             return Err(format!(
                 "the action {}: {} is not in `implements`, and a key only gives the module itself a \
                  command",
+                action.id, action.interface
+            ));
+        }
+        let app_has = interfaces::all().map(|(interface, _)| interface);
+        let mut of_the_app = (self.actions.iter()).filter(|it| it.interface.is_of_the_app());
+        if let Some(action) = of_the_app.find(|it| !app_has.contains(&it.interface)) {
+            return Err(format!(
+                "the action {}: this version of Streamline has no {}",
                 action.id, action.interface
             ));
         }
@@ -1696,6 +1709,14 @@ releaseCommand = "stopTalking"
         assert_refused(
             &deck("\"plya\""),
             &["the action go", "streamline:deck@1 has no command `plya`"],
+        );
+        assert_refused(
+            &deck("\"load\""),
+            &["the action go: `load` of streamline:deck@1 needs arguments, and a key gives none"],
+        );
+        assert_refused(
+            &deck("\"play\"").replace("deck@1", "dekc@1"),
+            &["the action go: this version of Streamline has no streamline:dekc@1"],
         );
     }
 

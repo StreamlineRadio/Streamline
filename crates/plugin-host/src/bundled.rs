@@ -139,6 +139,11 @@ releaseCommand = "pttUp"
         for (module, command, expected) in [
             ("streamline.deck", "plya", "has no command `plya`"),
             (
+                "streamline.deck",
+                "load",
+                "the action play: `load` of streamline:deck@1 needs arguments",
+            ),
+            (
                 "streamline.queue",
                 "play",
                 "streamline.queue, which is not in `modules`",

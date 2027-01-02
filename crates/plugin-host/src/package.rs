@@ -470,7 +470,8 @@ fn damaged(err: ZipError) -> PackageError {
     PackageError::Damaged(err.to_string())
 }
 
-/// Checks the actions of the interfaces that the package describes. The app has the others.
+/// Checks the actions of the interfaces that the package describes. The manifest checks those of the app
+/// itself.
 fn check_actions(manifest: &Manifest, descriptions: &[Arc<Description>]) -> Result<(), String> {
     for action in &manifest.actions {
         let mut descriptions = descriptions.iter();
@@ -641,6 +642,20 @@ mod tests {
             let problem = refusal(&with_action(command, release_command)).to_string();
             assert!(problem.contains(expected), "{problem}");
         }
+
+        // Also for what the package has no description of.
+        let manifest = format!(
+            "{HEADLESS_MANIFEST}implements = [\"streamline:deck@1\"]\n\
+             [[actions]]\nid = \"load\"\nlabel = \"Load\"\n\
+             interface = \"streamline:deck@1\"\ncommand = \"load\"\n"
+        );
+        let entries = [
+            file("manifest.toml", manifest),
+            file("logic.wasm", "the logic"),
+        ];
+        let problem = refusal(&entries).to_string();
+        let expected = "manifest.toml is refused: the action load: `load` of streamline:deck@1 needs arguments, and a key gives none";
+        assert!(problem.contains(expected), "{problem}");
     }
 
     #[test]

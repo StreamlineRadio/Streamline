@@ -688,6 +688,28 @@ fn the_host_checks_what_the_wit_files_describe() {
 }
 
 /// An interface with a command that takes a record and one that gives a record.
+/// A key has none to give, so an action can only be one of the others.
+#[test]
+fn the_host_knows_which_commands_need_arguments() {
+    for described in Described::all() {
+        let interface = described.name.parse().unwrap();
+        for command in described.commands() {
+            let is_optional = |ty: &Type| match ty {
+                Type::Id(id) => matches!(described.wit.types[*id].kind, TypeDefKind::Option(_)),
+                _ => false,
+            };
+            let needs_arguments = !command.params.iter().all(|it| is_optional(&it.ty));
+            let name = camel_case(&command.name);
+
+            assert_eq!(
+                interfaces::needs_arguments(&interface, &name),
+                needs_arguments,
+                "{name} of {interface}"
+            );
+        }
+    }
+}
+
 fn with_a_record_that_goes(takes: &str, gives: &str) -> Described {
     let text = format!(
         "package com-alice:playlist@1.0.0;

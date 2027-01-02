@@ -53,7 +53,7 @@ export async function openModulePage(page: ModulePage): Promise<void> {
 		},
 		{ capture: true }
 	);
-	window.addEventListener('focus', () => tell('used'));
+	window.addEventListener('focus', () => tell('focused'));
 	window.addEventListener('pointerdown', () => tell('used'), { capture: true });
 	window.addEventListener('pointerdown', () => tell('pressed'), { capture: true });
 	window.addEventListener('pointerup', () => tell('letGo'), { capture: true });

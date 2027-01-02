@@ -15,6 +15,7 @@ import { KEYS } from './webdriver.ts';
 const SHELL_TIMEOUT_MS = 30_000;
 /** Without a press of the mouse, a window opens no other dialog for so long. */
 const PAUSE_AFTER_CLOSE_MS = 2000;
+const DIALOG_TIMEOUT_MS = 10_000;
 const NORMAL_WINDOW = { width: 1280, height: 800 };
 const SMALL_WINDOW = { width: 320, height: 240 };
 const SONGS = 'test.songs';
@@ -143,23 +144,31 @@ describe('the dialogs that a module opens, in the real app', () => {
 		await waitUntil('the page in the dialog', () => isThere(`${PAGE}:not(.invisible)`));
 		await dialogsArePlaced(app.ui);
 	};
-	/** Longer than a window waits with the next dialog, which it asks for all the time. */
-	const noneOpensAnyMore = async () => {
-		const seen = await run<boolean>(
-			`return new Promise((resolve) => {
-				const end = performance.now() + arguments[1];
-				const look = () => {
-					if (document.querySelector(arguments[0])) resolve(true);
-					else if (performance.now() < end) requestAnimationFrame(look);
-					else resolve(false);
+	/**
+	 * Whether a dialog opens within `forMs`, or is open already. The page watches for it, because one
+	 * that closes at once can be gone before the next frame, and before the test looks again.
+	 */
+	const dialogOpens = (forMs: number) =>
+		run<boolean>(
+			`const [selector, forMs] = arguments;
+			const isOpen = () => document.querySelector(selector) !== null;
+			if (isOpen()) return true;
+			return new Promise((resolve) => {
+				const done = (opened) => {
+					observer.disconnect();
+					clearTimeout(timer);
+					resolve(opened);
 				};
-				look();
+				const observer = new MutationObserver(() => isOpen() && done(true));
+				const timer = setTimeout(() => done(false), forMs);
+				observer.observe(document.body, { childList: true, subtree: true });
 			});`,
 			DIALOG,
-			PAUSE_AFTER_CLOSE_MS + 1000
+			forMs
 		);
-		assert.equal(seen, false);
-	};
+	/** Longer than a window waits with the next dialog, which it asks for all the time. */
+	const noneOpensAnyMore = async () =>
+		assert.equal(await dialogOpens(PAUSE_AFTER_CLOSE_MS + 1000), false);
 	const dialogIsGone = () => waitUntil('the dialog to close', async () => !(await isThere(DIALOG)));
 	const nameInPage = () =>
 		inFrame(PAGE, () => run<string>(`return document.querySelector('input').value;`));
@@ -446,7 +455,7 @@ describe('the dialogs that a module opens, in the real app', () => {
 
 		it('do not take the user back from another window, however often they open', async () => {
 			await start('flicker');
-			await waitUntil('one of them', () => isThere(DIALOG));
+			assert.ok(await dialogOpens(DIALOG_TIMEOUT_MS), 'one of them opens');
 
 			await press(DECK);
 

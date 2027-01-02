@@ -233,6 +233,73 @@ describe('ModuleFrame', () => {
 		await says(frame, 'used');
 		expect(onfocusin).toHaveBeenCalledOnce();
 		expect(onfocusin.mock.calls[0][0].target).toBe(frame);
+
+		await says(frame, 'focused');
+		expect(onfocusin).toHaveBeenCalledTimes(2);
+	});
+
+	describe('after a press elsewhere that leaves the focus in the frame', () => {
+		async function pressElsewhere() {
+			const { container, rerender, frame } = await renderFrame();
+			const activeElement = vi.spyOn(document, 'activeElement', 'get').mockReturnValue(frame);
+			await fireEvent.pointerDown(document.body);
+			const onfocusin = vi.fn();
+			container.addEventListener('focusin', onfocusin);
+			return { rerender, frame, activeElement, onfocusin };
+		}
+
+		it('does not count the focus that the page had before', async () => {
+			const { frame, onfocusin } = await pressElsewhere();
+
+			await says(frame, 'focused');
+			await fireEvent.pointerUp(document.body);
+			await says(frame, 'focused');
+
+			expect(onfocusin).not.toHaveBeenCalled();
+		});
+
+		it('counts a press in the page', async () => {
+			const { frame, onfocusin } = await pressElsewhere();
+
+			await says(frame, 'used');
+
+			expect(onfocusin).toHaveBeenCalledOnce();
+		});
+
+		it('counts the focus that comes back into the page', async () => {
+			const { frame, onfocusin } = await pressElsewhere();
+			await fireEvent.pointerUp(document.body);
+
+			await fireEvent.focusIn(document.body);
+			await says(frame, 'focused');
+
+			expect(onfocusin).toHaveBeenCalledOnce();
+		});
+
+		it('counts the focus once the press did take it out of the page', async () => {
+			const { frame, activeElement, onfocusin } = await pressElsewhere();
+			activeElement.mockReturnValue(document.body);
+			await fireEvent.pointerUp(document.body);
+
+			activeElement.mockReturnValue(frame);
+			await says(frame, 'focused');
+
+			expect(onfocusin).toHaveBeenCalledOnce();
+		});
+
+		it('counts the focus of the page of the next run', async () => {
+			const { rerender, activeElement, onfocusin } = await pressElsewhere();
+			await fireEvent.pointerUp(document.body);
+
+			await rerender({ run: 2 });
+			await hostKnows();
+			const nextFrame = screen.getByTitle<HTMLIFrameElement>(MODULE_ID);
+			activeElement.mockReturnValue(nextFrame);
+			await says(nextFrame, 'focused');
+
+			expect(onfocusin).toHaveBeenCalledOnce();
+			expect(onfocusin.mock.calls[0][0].target).toBe(nextFrame);
+		});
 	});
 
 	describe('in the settings dialog', () => {

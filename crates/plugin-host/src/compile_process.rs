@@ -208,7 +208,21 @@ impl CompileProgram {
 /// For tests, where the program that runs is not the app.
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_hooks {
+    use streamline_plugin_api::ModuleId;
+
     use super::*;
+    use crate::compile_cache::{CodeKey, CompileCache, Saved};
+    use crate::runtime::engine;
+
+    /// Compiles a module and puts its code in the cache, for a test that is about something else. The
+    /// app does that with the lowest priority, and next to other tests it can take over its limit.
+    pub fn keep_code(cache: &CompileCache, module: &ModuleId, wasm: &[u8]) {
+        let key = CodeKey::new(&engine(), wasm, CompileLimits::default());
+        let code = engine().precompile_component(wasm).expect("it compiles");
+        cache
+            .save(module, &key, &Saved::Code(code))
+            .expect("the folder can be written");
+    }
 
     /// Compiles with other limits, and waits for it.
     #[cfg(test)]
@@ -274,13 +288,20 @@ pub(crate) mod tests {
     }
 
     /// The same program, with something in its arguments to find it by.
-    fn marked(mark: &'static str, limits: CompileLimits) -> CompileProgram {
+    fn marked(mark: &str, limits: CompileLimits) -> CompileProgram {
         let mut program = compile_program().with_limits(limits);
-        program.arguments.push(mark);
+        let mark = mark_of(std::process::id(), mark);
+        program.arguments.push(mark.leak());
         program
     }
 
-    pub(crate) fn slow_and_marked(mark: &'static str) -> CompileProgram {
+    /// With the id of the process that starts it, because another checkout can run the same tests
+    /// at the same time.
+    fn mark_of(starter: u32, mark: &str) -> String {
+        format!("{starter}{mark}")
+    }
+
+    pub(crate) fn slow_and_marked(mark: &str) -> CompileProgram {
         let limits = CompileLimits {
             time: MINUTES,
             ..CompileLimits::default()
@@ -292,8 +313,12 @@ pub(crate) mod tests {
         running(mark) > 0
     }
 
-    /// How many processes there are with this mark.
+    /// How many processes with this mark these tests started and are still there.
     pub(crate) fn running(mark: &str) -> usize {
+        running_of(std::process::id(), mark)
+    }
+
+    fn running_of(starter: u32, mark: &str) -> usize {
         let mut list = if cfg!(windows) {
             let mut list = Command::new("powershell");
             list.args([
@@ -310,7 +335,7 @@ pub(crate) mod tests {
         let list = list.output().unwrap();
         assert!(list.status.success(), "{list:?}");
         String::from_utf8_lossy(&list.stdout)
-            .matches(&format!("{ARGUMENT} {mark}"))
+            .matches(&format!("{ARGUMENT} {}", mark_of(starter, mark)))
             .count()
     }
 
@@ -449,14 +474,16 @@ pub(crate) mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        wait_until("it never started", || runs("--app-crashes"));
+        let app_id = app.id();
+        let compiles = || running_of(app_id, "--app-crashes") > 0;
+        wait_until("it never started", compiles);
         // By now it compiles.
         std::thread::sleep(Duration::from_secs(1));
 
         app.kill().unwrap();
         app.wait().unwrap();
 
-        wait_until("it still runs", || !runs("--app-crashes"));
+        wait_until("it still runs", || !compiles());
     }
 
     #[cfg(target_os = "linux")]

@@ -145,8 +145,9 @@
 	}
 
 	function close() {
-		if (hasUnsaved) asksToClose = true;
-		else onclose();
+		if (!hasUnsaved) onclose();
+		// A page can ask this while another dialog covers its own, and the question would come on that.
+		else if (!pageArea?.closest('[data-modal] [inert]')) asksToClose = true;
 	}
 </script>
 

@@ -67,7 +67,8 @@ export const packModule = (
 		isSingleton = false,
 		settings = '',
 		name = 'E2E',
-		version = '1.0.0'
+		version = '1.0.0',
+		author = 'E2E'
 	}: {
 		controls?: string[];
 		reads?: string[];
@@ -76,6 +77,7 @@ export const packModule = (
 		settings?: string;
 		name?: string;
 		version?: string;
+		author?: string;
 	} = {}
 ): Buffer => {
 	const requiring = (interfaces: string[], access: 'control' | 'read') =>
@@ -90,7 +92,7 @@ access = "${access}"
 	const manifest = `id = "${moduleId}"
 name = "${name}"
 version = "${version}"
-author = "E2E"
+author = "${author}"
 hostApi = "^1.0.0"
 kind = "window"
 singleton = ${isSingleton}

@@ -921,7 +921,12 @@ pub(crate) mod tests {
             let name = file.file_name().unwrap().to_str().unwrap().to_owned();
             rig.installs.open(file, PluginSource::File);
             let asking = rig.until(&name, "asking");
-            let update = json!({"installedVersion": before, "change": change, "affected": []});
+            let update = json!({
+                "installedVersion": before,
+                "installedAuthor": null,
+                "change": change,
+                "affected": [],
+            });
             assert_eq!(asking["update"], update);
             assert_eq!(rig.installed()[0].version, before);
 

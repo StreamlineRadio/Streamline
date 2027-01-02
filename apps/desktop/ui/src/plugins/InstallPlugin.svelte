@@ -9,8 +9,9 @@
 		type WindowSize
 	} from '../lib/bindings';
 	import { inLanguageOfApp } from '../lib/in-language';
+	import { isolated } from '../modules/shown-text';
 	import { m } from '../paraglide/messages.js';
-	import { dropHeldKey, focusInPlace, isLeftOver } from './question-buttons';
+	import { focusInPlace, isLeftOver } from './question-buttons';
 	import { listOfNames } from './plugin-names';
 	import PluginFacts from './PluginFacts.svelte';
 
@@ -99,6 +100,15 @@
 		installed:
 			update?.installedVersion ?? (step.kind === 'refused' ? step.installedVersion : null) ?? ''
 	});
+	/** For an update whose package names another maker than the installed one. */
+	const otherMaker = $derived(
+		plugin && update?.installedAuthor
+			? m.plugin_update_other_maker({
+					maker: isolated(plugin.author.trim()),
+					installed: isolated(update.installedAuthor)
+				})
+			: null
+	);
 	/** The one refusal of an update that comes without a question. */
 	const breaksInterface = $derived(step.kind === 'refused' && step.reason === 'breaksInterface');
 	const title = $derived(
@@ -193,15 +203,17 @@
 
 <Modal {title} onClose={close} width="34rem">
 	<!-- What Streamline says comes first, so a small window shows it without scrolling. -->
+	<!-- It has room for the longest usual question, so nothing moves between the steps. In a window too
+	low for that it grows with its text and only the dialog scrolls. -->
 	<!-- In the tab order, so the keyboard can scroll a text that is longer than its place. -->
 	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 	<div
 		role="group"
 		aria-label={title}
 		tabindex="0"
-		class="h-60 shrink-0 overflow-y-auto rounded pr-3 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none"
+		class="min-h-80 shrink-0 rounded pr-3 focus-visible:ring-2 focus-visible:ring-secondary-300 focus-visible:outline-none [@media(min-height:50rem)]:h-80 [@media(min-height:50rem)]:overflow-y-auto"
 	>
-		<div role="status" class="flex flex-col gap-3 text-primary-100 select-text">
+		<div role="status" class="flex flex-col gap-2 text-primary-100 select-text">
 			{#if step.kind === 'checking'}
 				<p>{m.plugin_install_checking()}</p>
 			{:else if step.kind === 'asking' && update}
@@ -209,6 +221,9 @@
 					<p class="font-semibold text-warning-300">{m.plugin_update_on_air()}</p>
 				{/if}
 				<p class="text-base font-semibold">{updateQuestions[update.change](versions)}</p>
+				{#if otherMaker}
+					<p class="wrap-anywhere text-warning-300">{otherMaker}</p>
+				{/if}
 				{#if update.affected.length > 0}
 					<p class="text-warning-300">
 						{m.plugin_update_affected({ names: listOfNames(update.affected) })}
@@ -271,7 +286,6 @@
 				type="button"
 				class="rounded border border-primary-700 bg-primary-800 px-3 py-1.5 text-primary-100 hover:bg-primary-700 focus:border-secondary-500 focus:outline-none"
 				onclick={(event) => isLeftOver(event) || close()}
-				onkeydown={dropHeldKey}
 				{@attach focusInPlace}
 			>
 				{@render label(
@@ -294,7 +308,6 @@
 				aria-disabled={!isAsking && !canOpenWindow}
 				onmousedown={keepFocus}
 				onclick={(event) => isLeftOver(event) || act()}
-				onkeydown={dropHeldKey}
 			>
 				{@render label(
 					[

@@ -947,13 +947,16 @@ describe('App', () => {
 			expect(field()).toHaveValue('25');
 		});
 
-		it('of one without a window open from the list of plugins, which is back after them', async () => {
+		it('of one without a window open on the list of plugins, which stays under them', async () => {
 			const logger = form({ name: { en: 'Logger' }, isHeadless: true }, true);
 			await openWith({ [NOTES]: form(), [LOGGER]: logger });
 
 			const dialog = await openFromList('Logger');
 
-			expect(screen.getAllByRole('dialog')).toEqual([dialog]);
+			const list = screen.getByRole('dialog', { name: 'Plugins' });
+			expect(screen.getAllByRole('dialog')).toEqual([list, dialog]);
+			expect(list).toHaveAttribute('inert');
+			expect(dialog).not.toHaveAttribute('inert');
 			expect(dialog).toHaveTextContent('Logger');
 			expect(dialog.closest('[data-modal]')).not.toBeNull();
 			expect(applyButtons()).toEqual([]);
@@ -962,8 +965,8 @@ describe('App', () => {
 			await vi.waitFor(() => expect(field()).toHaveValue('25'));
 
 			await fireEvent.keyDown(window, { key: 'Escape' });
-			const list = screen.getByRole('dialog', { name: 'Plugins' });
 			expect(screen.getAllByRole('dialog')).toEqual([list]);
+			expect(list).not.toHaveAttribute('inert');
 			expect(within(list).getByRole('button', { name: settingsOf('Logger') })).toHaveFocus();
 			expect(
 				within(list).queryByRole('button', { name: settingsOf('Notes') })
@@ -1927,7 +1930,12 @@ describe('App', () => {
 		])('says after an update what the switches of the plugin are: %o', async (switches, text) => {
 			const jingles = { builtIn: false, name: { en: 'Jingles' }, ...switches };
 			const installed = install({ kind: 'installed', isStarting: false, stopReason: null });
-			const update = { installedVersion: '0.9.0', change: 'newer', affected: [] };
+			const update = {
+				installedVersion: '0.9.0',
+				installedAuthor: null,
+				change: 'newer',
+				affected: []
+			};
 			const open = { ...installed.state.open, update };
 			render(App);
 
@@ -2006,14 +2014,15 @@ describe('App', () => {
 			}
 		);
 
-		it('goes away for a question of the app, and is back after it with the focus on Cancel', async () => {
+		it('stays under a question of the app, which has the focus and the keys until it goes', async () => {
 			render(App);
 			await theStoreHas(install({ kind: 'asking' }));
-			within(installWindow()!).getByRole('button', { name: 'Install' }).focus();
+			const confirm = within(installWindow()!).getByRole('button', { name: 'Install' });
+			confirm.focus();
 
 			await theStoreHas(quitQuestion, install({ kind: 'asking' }));
 
-			expect(installWindow()).not.toBeInTheDocument();
+			expect(installWindow()).toHaveAttribute('inert');
 			expect(within(question()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
 			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
 			expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'cancel');
@@ -2021,7 +2030,8 @@ describe('App', () => {
 
 			await theStoreHas(install({ kind: 'asking' }));
 			expect(question()).not.toBeInTheDocument();
-			expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+			expect(installWindow()).not.toHaveAttribute('inert');
+			expect(confirm).toHaveFocus();
 		});
 
 		describe('and the question about removing one', () => {
@@ -2135,9 +2145,10 @@ describe('App', () => {
 				await fireEvent.click(within(removeWindow()!).getByRole('checkbox'));
 
 				await theStoreHas(...entries, quitQuestion);
-				expect(removeWindow()).not.toBeInTheDocument();
+				expect(removeWindow()).toHaveAttribute('inert');
 				await theStoreHas(...entries);
 
+				expect(removeWindow()).not.toHaveAttribute('inert');
 				expect(within(removeWindow()!).getByRole('checkbox')).not.toBeChecked();
 			});
 
@@ -2180,32 +2191,49 @@ describe('App', () => {
 				expect(removeWindow()).not.toBeInTheDocument();
 			});
 
-			it('is alone until it is answered, and gives its place back to the list', async () => {
+			it('lies on the list, and an install waits for its answer before it does the same', async () => {
 				render(App);
 				await theStoreHas(...entries);
 				const list = await openList();
-				await fireEvent.click(list.getByRole('button', { name: REMOVE_JINGLES }));
-				expect(pluginList()).not.toBeInTheDocument();
+				const remove = list.getByRole('button', { name: REMOVE_JINGLES });
+				await fireEvent.click(remove);
+				expect(pluginList()).toHaveAttribute('inert');
 
 				await theStoreHas(...entries, install({ kind: 'asking' }));
-				expect(removeWindow()).toBeInTheDocument();
+				expect(removeWindow()).not.toHaveAttribute('inert');
 				expect(installWindow()).not.toBeInTheDocument();
 				await theStoreHas(...entries, install({ kind: 'asking' }), quitQuestion);
-				expect(removeWindow()).not.toBeInTheDocument();
-				expect(question()).toBeInTheDocument();
+				expect(installWindow()).not.toBeInTheDocument();
+				expect(removeWindow()).toHaveAttribute('inert');
+				expect(pluginList()).toHaveAttribute('inert');
+				expect(question()).not.toHaveAttribute('inert');
 				await theStoreHas(...entries, install({ kind: 'asking' }));
 
 				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Cancel' }));
 				expect(removeWindow()).not.toBeInTheDocument();
 				expect(within(installWindow()!).getByRole('button', { name: 'Cancel' })).toHaveFocus();
-				expect(pluginList()).not.toBeInTheDocument();
+				expect(pluginList()).toHaveAttribute('inert');
 
 				await theStoreHas(...entries);
-				const remove = within(pluginList()!).getByRole('button', { name: REMOVE_JINGLES });
+				expect(pluginList()).not.toHaveAttribute('inert');
 				expect(remove).toHaveFocus();
 			});
 
-			it('comes back to the list with the focus on Close when the plugin is gone', async () => {
+			it('closes alone on Escape, and leaves the focus on what it came from', async () => {
+				render(App);
+				await theStoreHas(...entries);
+				const list = await openList();
+				const remove = list.getByRole('button', { name: REMOVE_JINGLES });
+				await fireEvent.click(remove);
+
+				await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+
+				expect(removeWindow()).not.toBeInTheDocument();
+				expect(pluginList()).not.toHaveAttribute('inert');
+				expect(remove).toHaveFocus();
+			});
+
+			it('leaves the list under it with the focus on Close when the plugin is gone', async () => {
 				render(App);
 				await theStoreHas(...entries);
 				const list = await openList();
@@ -2217,21 +2245,42 @@ describe('App', () => {
 
 				await fireEvent.click(within(removeWindow()!).getByRole('button', { name: 'Remove' }));
 
-				await vi.waitFor(() => expect(pluginList()).toBeInTheDocument());
+				await vi.waitFor(() => expect(removeWindow()).not.toBeInTheDocument());
 				expect(pluginList()).toHaveTextContent('You have no plugins installed.');
-				expect(within(pluginList()!).getByText('Close')).toHaveFocus();
+				await vi.waitFor(() => expect(within(pluginList()!).getByText('Close')).toHaveFocus());
 			});
 		});
 
-		it('makes way for the window of a plugin that was installed from the list', async () => {
-			render(App);
-			await theStoreHas();
+		const openPlugins = async () => {
 			await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }));
 			await fireEvent.click(await screen.findByRole('menuitem', { name: 'Plugins…' }));
-			const list = () => screen.queryByRole('dialog', { name: 'Plugins' });
-			expect(list()).toBeInTheDocument();
+		};
+		const plugins = () => screen.queryByRole('dialog', { name: 'Plugins' });
+
+		it('lies on the list when a file comes while that is open, and Escape closes only it', async () => {
+			render(App);
+			await theStoreHas();
+			await openPlugins();
+			const folder = within(plugins()!).getByRole('button', { name: 'Open plugin folder' });
+			folder.focus();
+
+			await theStoreHas(install({ kind: 'asking' }));
+			expect(plugins()).toHaveAttribute('inert');
+			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+			expect(pluginInstallClose).toHaveBeenCalledExactlyOnceWith(5);
+			expect(plugins()).toBeInTheDocument();
+			await theStoreHas();
+
+			expect(plugins()).not.toHaveAttribute('inert');
+			expect(folder).toHaveFocus();
+		});
+
+		it('takes the list along when it makes way for the window of the plugin', async () => {
+			render(App);
+			await theStoreHas();
+			await openPlugins();
 			await theStoreHas(install({ kind: 'installed', isStarting: false, stopReason: null }));
-			expect(list()).not.toBeInTheDocument();
+			expect(plugins()).toHaveAttribute('inert');
 
 			await fireEvent.click(await screen.findByRole('button', { name: 'Open its window' }));
 			await theStoreHas();
@@ -2279,21 +2328,28 @@ describe('App', () => {
 			await vi.waitFor(() => expect(list()).toHaveTextContent('streamline.deck Version 1.2.3'));
 		});
 
-		it('makes way for the question of the app about a module, and is back in the same place', async () => {
+		it('stays under the question of the app about a module, which has the focus and the keys', async () => {
 			let answer!: (isChanged: boolean) => void;
 			moduleSetEnabled.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+			dialogAnswer.mockClear();
 			await open();
-			deckSwitch().focus();
-			await fireEvent.click(deckSwitch());
+			const toggle = deckSwitch();
+			await fireEvent.click(toggle);
 			expect(moduleSetEnabled).toHaveBeenCalledExactlyOnceWith('streamline.deck', false);
 
 			await theStoreHas(listing({ 'streamline.deck': deck }), deckQuestion);
-			expect(list()).not.toBeInTheDocument();
+			const question = screen.getByRole('dialog', { name: 'On air' });
+			expect(list()).toHaveAttribute('inert');
+			expect(within(question).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+			await fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+			expect(dialogAnswer).toHaveBeenCalledExactlyOnceWith(3, 'cancel');
 			answer(false);
 			await theStoreHas(listing({ 'streamline.deck': deck }));
 
-			expect(deckSwitch()).toHaveFocus();
-			await vi.waitFor(() => expect(deckSwitch()).toBeChecked());
+			expect(list()).not.toHaveAttribute('inert');
+			expect(deckSwitch()).toBe(toggle);
+			expect(toggle).toHaveFocus();
+			await vi.waitFor(() => expect(toggle).toBeChecked());
 		});
 
 		it('closes with Escape', async () => {

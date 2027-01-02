@@ -1249,6 +1249,8 @@ export type ListedModule_Deserialize = {
 	hidden: boolean,
 	/**  By language. A built-in module has none: the app has its name. */
 	name?: { [key in string]: string } | null,
+	/**  Who made a plugin, as its manifest says it. Only once it was read here. */
+	author?: string | null,
 	/**  Only of a plugin. A built-in module has that of the app. */
 	version?: string | null,
 	/**  Of the package of a plugin. It changes with every other package, also one of the same version. */
@@ -1281,6 +1283,8 @@ export type ListedModule_Serialize = {
 	hidden: boolean,
 	/**  By language. A built-in module has none: the app has its name. */
 	name: { [key in string]: string } | null,
+	/**  Who made a plugin, as its manifest says it. Only once it was read here. */
+	author: string | null,
 	/**  Only of a plugin. A built-in module has that of the app. */
 	version: string | null,
 	/**  Of the package of a plugin. It changes with every other package, also one of the same version. */
@@ -1467,7 +1471,7 @@ export type OpenInstall_Deserialize = {
 	/**  `null` until the file is read, and when it isn't a package. */
 	plugin?: PluginDetails_Deserialize | null,
 	/**  What changes for the plugin when it is installed already. */
-	update?: PluginUpdate | null,
+	update?: PluginUpdate_Deserialize | null,
 	step: InstallStep_Deserialize,
 };
 
@@ -1479,7 +1483,7 @@ export type OpenInstall_Serialize = {
 	/**  `null` until the file is read, and when it isn't a package. */
 	plugin: PluginDetails_Serialize | null,
 	/**  What changes for the plugin when it is installed already. */
-	update: PluginUpdate | null,
+	update: PluginUpdate_Serialize | null,
 	step: InstallStep_Serialize,
 };
 
@@ -1590,8 +1594,23 @@ export type PluginDetails_Serialize = {
 };
 
 /**  What changes for a plugin that is installed, when another package takes its place. */
-export type PluginUpdate = {
+export type PluginUpdate = PluginUpdate_Serialize | PluginUpdate_Deserialize;
+
+/**  What changes for a plugin that is installed, when another package takes its place. */
+export type PluginUpdate_Deserialize = {
 	installedVersion: string,
+	/**  Who made the installed one, when the package names another maker. */
+	installedAuthor?: string | null,
+	change: VersionChange,
+	/**  The names of the plugins that run now and may not work any more after it, by language. */
+	affected: { [key in string]: string }[],
+};
+
+/**  What changes for a plugin that is installed, when another package takes its place. */
+export type PluginUpdate_Serialize = {
+	installedVersion: string,
+	/**  Who made the installed one, when the package names another maker. */
+	installedAuthor: string | null,
 	change: VersionChange,
 	/**  The names of the plugins that run now and may not work any more after it, by language. */
 	affected: { [key in string]: string }[],

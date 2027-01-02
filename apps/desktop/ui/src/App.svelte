@@ -93,7 +93,7 @@
 	const settingsOfPlugins = $derived(
 		new Map(Object.entries(settingsForms).map(([id, form]) => [id, pluginSettings(form)]))
 	);
-	/** The list of plugins while it is open, also when another dialog is in its place. */
+	/** The list of plugins while it is open. */
 	let pluginList = $state.raw<PluginList>();
 
 	const nameOf = (moduleId: string) => {
@@ -113,6 +113,13 @@
 		});
 	}
 	const onAir = $derived(store.state('host', 'streamline:on-air@1')?.active === true);
+
+	// A new install waits while the app asks something or a removal does, or it would come on top.
+	let shownInstallId = $state<number>();
+	$effect.pre(() => {
+		if (openDialogs.length === 0 && !removal) shownInstallId = openInstall?.id;
+	});
+	const shownInstall = $derived(openInstall?.id === shownInstallId ? openInstall : undefined);
 
 	function useOf(moduleId: string) {
 		if (windowManager?.hasWindowOf(moduleId)) return 'inWindows';
@@ -255,6 +262,20 @@
 {#snippet pageInSettings(windowId: string, moduleId: string, settings: PageSettings)}
 	<ModuleWindow {windowId} {moduleId} {store} {settings} />
 {/snippet}
+<ModuleMessages messagesByModule={moduleMessages} />
+<!-- The dialogs lie on each other in this order, and only the top one can be used. -->
+{#if pluginList && listedModules}
+	<PluginsDialog
+		list={pluginList}
+		modules={listedModules}
+		appVersion={version}
+		hasWindowOf={(moduleId) => windowManager?.hasWindowOf(moduleId) ?? false}
+		hasSettings={(moduleId) => settingsForms[moduleId]?.isHeadless ?? false}
+		onopensettings={(moduleId) => (openModuleId = moduleId)}
+		onremove={askToRemove}
+		onclose={() => (pluginList = undefined)}
+	/>
+{/if}
 {#if openModuleId && openForm && windowManager}
 	{@const moduleId = openModuleId}
 	{@const { pageHeight } = openForm}
@@ -275,44 +296,28 @@
 		/>
 	{/key}
 {/if}
-<ModuleMessages messagesByModule={moduleMessages} />
-<!-- One dialog at a time, and a question of the app goes first. Next to each other they would share the
-focus and the keys. The list of plugins is last: it is where the user came from. -->
-{#if openDialogs.length === 0}
-	{#if removal}
-		<RemovePlugin
-			{removal}
-			use={useOf(removal.moduleId)}
+{#if removal}
+	<RemovePlugin
+		{removal}
+		use={useOf(removal.moduleId)}
+		{onAir}
+		onclose={() => (removal = undefined)}
+	/>
+{:else if shownInstall}
+	{#key shownInstall.id}
+		<InstallPlugin
+			install={shownInstall}
 			{onAir}
-			onclose={() => (removal = undefined)}
+			isOff={!!shownInstall.plugin &&
+				listedModules?.[shownInstall.plugin.moduleId]?.enabled === false}
+			showsWindows={!!shownInstall.plugin && isShown(shownInstall.plugin)}
+			onopenwindow={async (moduleId, size) => {
+				await windowManager?.openWindow(moduleId, size);
+				// The list would be in front of that window.
+				pluginList = undefined;
+			}}
 		/>
-	{:else if openInstall}
-		{#key openInstall.id}
-			<InstallPlugin
-				install={openInstall}
-				{onAir}
-				isOff={!!openInstall.plugin &&
-					listedModules?.[openInstall.plugin.moduleId]?.enabled === false}
-				showsWindows={!!openInstall.plugin && isShown(openInstall.plugin)}
-				onopenwindow={async (moduleId, size) => {
-					await windowManager?.openWindow(moduleId, size);
-					// The list would be back in front of that window.
-					pluginList = undefined;
-				}}
-			/>
-		{/key}
-	{:else if pluginList && listedModules && !openForm}
-		<PluginsDialog
-			list={pluginList}
-			modules={listedModules}
-			appVersion={version}
-			hasWindowOf={(moduleId) => windowManager?.hasWindowOf(moduleId) ?? false}
-			hasSettings={(moduleId) => settingsForms[moduleId]?.isHeadless ?? false}
-			onopensettings={(moduleId) => (openModuleId = moduleId)}
-			onremove={askToRemove}
-			onclose={() => (pluginList = undefined)}
-		/>
-	{/if}
+	{/key}
 {/if}
 <DialogHost dialogs={openDialogs} />
 <ToastHost toasts={openToasts} />

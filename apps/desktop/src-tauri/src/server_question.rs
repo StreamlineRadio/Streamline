@@ -239,12 +239,13 @@ pub(crate) mod fake {
 
     impl ServerQuestion for FakeQuestion {
         fn show(&self, change: &PasswordMove) -> oneshot::Receiver<bool> {
-            self.asked.lock().unwrap().push(change.clone());
             let (sender, receiver) = oneshot::channel();
             match self.answer {
                 Some(answer) => sender.send(answer).unwrap(),
                 None => self.open.lock().unwrap().push(sender),
             }
+            // Last, because a test answers as soon as it sees this.
+            self.asked.lock().unwrap().push(change.clone());
             receiver
         }
     }

@@ -10,6 +10,7 @@ const module = (overrides: Partial<ListedModule_Serialize> = {}): ListedModule_S
 	hidden: false,
 	name: null,
 	windowSize: size,
+	author: null,
 	version: null,
 	sha256: null,
 	hasWindows: true,

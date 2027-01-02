@@ -57,7 +57,8 @@ describe('the requests of a page', () => {
 		{ id: 12, kind: 'closeDialog' },
 		{ id: 12, kind: 'closeDialog', answer: { name: 'Outro' } },
 		{ id: 13, kind: 'nameWindow', name: { text: '' } },
-		{ id: 13, kind: 'nameWindow', name: { firstFreeOf: ['A', 'B'] } }
+		{ id: 13, kind: 'nameWindow', name: { firstFreeOf: ['A', 'B'] } },
+		{ id: 14, kind: 'engineNow' }
 	])('come out as they went in: $kind', (request) => {
 		expect(readRequest(writeRequest(request))).toEqual(request);
 	});

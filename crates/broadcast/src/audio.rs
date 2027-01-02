@@ -27,6 +27,7 @@ use streamline_audio::meters::{
 };
 use streamline_audio::player::PlayerHandle;
 use streamline_audio::playhead::playhead_publisher;
+use streamline_audio::scheduler::Scheduler;
 use streamline_audio::sink::{OutputSink, OutputVolume, SinkError};
 use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
@@ -64,8 +65,38 @@ pub struct AudioEngine {
     next_node: AtomicU32,
     /// Outside `parts`, so a new volume never waits for a device that opens.
     output_volume: OutputVolume,
+    scheduler: EngineScheduler,
     toasts: Arc<Toasts>,
     parts: Mutex<Option<Parts>>,
+}
+
+/// The scheduler of the engine, for everything that plans on an exact frame of it. It never waits for
+/// a device that opens.
+#[derive(Clone)]
+pub struct EngineScheduler(Arc<Mutex<Option<Scheduler>>>);
+
+impl EngineScheduler {
+    pub fn new(scheduler: Scheduler) -> Self {
+        Self(Arc::new(Mutex::new(Some(scheduler))))
+    }
+
+    /// `None` once the engine has stopped: no frame comes any more, so nothing can be planned.
+    pub fn with<T>(&self, work: impl FnOnce(&mut Scheduler) -> T) -> Option<T> {
+        self.lock().as_mut().map(work)
+    }
+
+    /// The frame that the engine renders next.
+    pub fn next_frame(&self) -> Option<u64> {
+        self.with(|scheduler| scheduler.next_frame())
+    }
+
+    fn stop(&self) {
+        self.lock().take();
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Scheduler>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The engine as `start` returns it. Dropping it stops the engine, also while others still hold the
@@ -405,6 +436,9 @@ impl AudioEngine {
             clock,
             next_node: AtomicU32::new(1),
             output_volume: sink.volume(),
+            scheduler: EngineScheduler::new(
+                engine.scheduler().expect("a new engine has its scheduler"),
+            ),
             toasts,
             parts: Mutex::new(Some(Parts {
                 host,
@@ -421,6 +455,10 @@ impl AudioEngine {
             })),
         };
         Ok((audio_engine, host_fallback))
+    }
+
+    pub fn scheduler(&self) -> EngineScheduler {
+        self.scheduler.clone()
     }
 
     /// A player to give to `set_players`, which publishes its position and level under `instance`.
@@ -806,6 +844,7 @@ impl AudioEngine {
 
     /// Closes the device, then stops the render thread.
     pub fn stop(&self) {
+        self.scheduler.stop();
         let parts = self.lock().take();
         if let Some(mut parts) = parts {
             parts.sink.close();
@@ -2121,6 +2160,7 @@ mod tests {
             clock: clock_state,
             next_node: AtomicU32::new(1),
             output_volume: sink.volume(),
+            scheduler: EngineScheduler::new(engine.scheduler().unwrap()),
             toasts: Arc::clone(&host.toasts),
             parts: Mutex::new(Some(Parts {
                 host: AudioHost::Auto,
@@ -2516,12 +2556,15 @@ mod tests {
         let host = host();
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
         let player = audio_engine.new_player("deck", silent_player());
+        let scheduler = audio_engine.scheduler();
+        wait_until("frames", || scheduler.next_frame() > Some(0));
 
         audio_engine.stop();
         let stopped_at = blocks(&audio_engine);
         thread::sleep(Duration::from_millis(50));
 
         assert_eq!(blocks(&audio_engine), stopped_at);
+        assert_eq!(scheduler.next_frame(), None);
         assert_eq!(audio_engine.add_tap(0).err().unwrap(), STOPPED);
         audio_engine.set_players(vec![player]);
         assert!(audio_engine.lock().is_none());

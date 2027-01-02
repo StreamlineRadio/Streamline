@@ -15,8 +15,8 @@ use serde_json::{Map, Value, json};
 use streamline_sdk::background::Sent;
 use streamline_sdk::messages::{self, Kind};
 use streamline_sdk::{
-    CallError, Module, background, folders, http, instance_id, language, log, settings, state,
-    text, timers, window_name,
+    CallError, Module, background, engine, folders, http, instance_id, language, log, settings,
+    state, text, timers, window_name,
 };
 
 streamline_sdk::generate!({
@@ -147,6 +147,7 @@ impl Background {
             "name it after the first free" => {
                 return window_name::set_first_free(text.split(' ')).map_err(failed);
             }
+            "frame of the engine" => return Ok(engine::now().map_err(failed)?.to_string()),
             "read a file" => return fs::read_to_string(text).map_err(failed),
             "write a file" => {
                 let (path, content) = text.split_once('\n').unwrap();

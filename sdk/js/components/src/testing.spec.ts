@@ -302,6 +302,20 @@ describe('the rest of a fake hostApi', () => {
 		expect(fake.toasts).toEqual([{ kind: 'error', text: 'No' }]);
 	});
 
+	it('has the frame of the engine that the test says, or no engine', async () => {
+		const fake = fakeHostApi();
+		await expect(fake.hostApi.engine.now()).resolves.toBe(0);
+
+		fake.engineFrame = 48_000;
+		await expect(fake.hostApi.engine.now()).resolves.toBe(48_000);
+
+		fake.engineFrame = null;
+		await expect(fake.hostApi.engine.now()).rejects.toMatchObject({
+			name: 'HostError',
+			kind: 'unavailable'
+		});
+	});
+
 	it('keeps the name that the window gives itself, where no other window has one', async () => {
 		const fake = fakeHostApi();
 		expect(fake.windowName).toBe('');

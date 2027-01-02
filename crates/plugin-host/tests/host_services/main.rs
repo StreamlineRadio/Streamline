@@ -3,6 +3,7 @@
 //! `dev/test-module/background`, from its package on.
 
 mod background;
+mod engine;
 mod files_and_connections;
 mod folders;
 mod http;

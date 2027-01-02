@@ -294,6 +294,10 @@ fn main() {
             runtime.handle(),
         );
     }
+    if let Some(audio_engine) = &audio_engine {
+        let scheduler = audio_engine.scheduler();
+        modules.set_engine_clock(move || scheduler.next_frame());
+    }
     let decks = audio_engine.as_ref().map(|audio_engine| {
         let shared = Arc::new(DeckShared {
             store: Arc::clone(&store),

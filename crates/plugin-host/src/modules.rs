@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::mem;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use serde_json::{Map, Value};
 use streamline_core::store::{Store, Subscription};
@@ -27,7 +27,10 @@ use crate::module_state;
 use crate::names::Name;
 use crate::payload::{PayloadError, TypeReader};
 use crate::runtime::{CallError, Ended, Instance, ModuleRuntime, Prepared};
-use crate::{folders, module_texts, window_names};
+use crate::{engine, folders, module_texts, window_names};
+
+/// The frame that the audio engine renders next, and `None` once it has stopped.
+type EngineClock = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 pub struct Modules {
     store: Arc<Store>,
@@ -38,6 +41,8 @@ pub struct Modules {
     described: Mutex<HashMap<InterfaceId, Arc<Description>>>,
     /// What the app does itself, by the name of the interface.
     app_commands: Mutex<HashMap<String, Arc<AppCommands>>>,
+    /// Empty when the app runs without an audio engine.
+    engine_clock: OnceLock<EngineClock>,
     /// The instances by their id.
     running: Mutex<HashMap<String, Running>>,
     /// Locked after `running`.
@@ -140,6 +145,7 @@ impl Modules {
             interfaces,
             described: Mutex::default(),
             app_commands: Mutex::default(),
+            engine_clock: OnceLock::new(),
             running: Mutex::default(),
             messages: OpenMessages::default(),
             waits: Waits::default(),
@@ -154,6 +160,19 @@ impl Modules {
         commands: impl Fn(AppCommand<'_>) -> AppAnswer + Send + Sync + 'static,
     ) {
         lock(&self.app_commands).insert(interface.to_owned(), Arc::new(commands));
+    }
+
+    /// Has the modules see the count of the audio engine: `next_frame` gives the frame that it renders
+    /// next, and `None` once it has stopped. The app has one engine at most, so it does this once.
+    pub fn set_engine_clock(&self, next_frame: impl Fn() -> Option<u64> + Send + Sync + 'static) {
+        if self.engine_clock.set(Box::new(next_frame)).is_err() {
+            tracing::error!("the modules have an audio engine already");
+        }
+    }
+
+    /// The frame that the audio engine renders next. `None` without an engine, and once it has stopped.
+    pub fn engine_now(&self) -> Option<u64> {
+        self.engine_clock.get().and_then(|next_frame| next_frame())
     }
 
     pub(crate) fn app_commands(&self, interface: &str) -> Option<Arc<AppCommands>> {
@@ -225,6 +244,7 @@ impl Modules {
                 module_state::link(linker, &modules, &contract)?;
                 commands::link(linker, component, &modules, &contract)?;
                 module_messages::link(linker, &modules, &contract)?;
+                engine::link(linker, &modules)?;
                 host_functions(linker)
             }
         };

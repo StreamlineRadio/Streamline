@@ -348,6 +348,8 @@ export const commands = {
 	 * can only do this for its own window.
 	 */
 	moduleNameWindow: (windowId: string, name: NewWindowName, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("module_name_window", { windowId, name }, options),
+	/** The frame that the audio engine renders next, for `hostApi.engine.now`. */
+	moduleEngineNow: (options?: InvokeOptions) => __TAURI_INVOKE<EngineFrame>("module_engine_now", undefined, options),
 	/**
 	 * Closes a message of a module without a window. The main window shows them, and does this when the
 	 * user closes one or when its time is over.
@@ -767,6 +769,12 @@ export type EncoderStatusView_Serialize = {
 	dropoutsNet: number,
 	bufferedSeconds: number,
 };
+
+/**
+ *  A frame of the audio engine. A webview has it exactly: a number there is exact up to 2^53, which the
+ *  engine reaches after 5,900 years.
+ */
+export type EngineFrame = number;
 
 /**  What the user entered at a start that found no password. */
 export type EnteredPassword = {

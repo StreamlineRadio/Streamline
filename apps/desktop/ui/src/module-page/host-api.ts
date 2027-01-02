@@ -116,7 +116,8 @@ export function connectHostApi<Api extends HostApi | SettingsHostApi | DialogHos
 					if (listeners.delete(id)) send(id, { kind: 'unsubscribe' });
 				};
 			}
-		}
+		},
+		engine: { now: () => ask({ kind: 'engineNow' }) as Promise<number> }
 	});
 
 	const inSettings: Pick<SettingsHostApi, 'settings'> = {

@@ -27,6 +27,7 @@ export type PageQuestion =
 	/** The module has the last update. The next one waits for this. */
 	| { kind: 'acknowledge' }
 	| { kind: 'unsubscribe' }
+	| { kind: 'engineNow' }
 	| { kind: 'showToast'; toast: ModuleToast }
 	| { kind: 'closeToast' }
 	/** The user pressed on something that has songs to drag. The other messages of a drag come after it. */
@@ -217,6 +218,7 @@ function isPageRequest(data: unknown): data is PageRequest {
 			return typeof request.unsaved === 'boolean';
 		case 'acknowledge':
 		case 'unsubscribe':
+		case 'engineNow':
 		case 'closeToast':
 		case 'pressSongs':
 		case 'cancelSongs':

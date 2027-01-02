@@ -10,6 +10,7 @@ const module = (overrides: Partial<ModuleSwitch_Serialize> = {}): ModuleSwitch_S
 	hidden: false,
 	name: null,
 	windowSize: size,
+	ports: [],
 	...overrides
 });
 const names = (modules: Record<string, ModuleSwitch_Serialize>) =>

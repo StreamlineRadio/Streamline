@@ -1,11 +1,13 @@
 //! The utility nodes of the routing graph: bus, gain and meter.
 
+use streamline_core::node_ranges;
+
 use crate::Block;
 use crate::graph::{GraphBuilder, Node, NodeId};
 use crate::parameter::{Parameter, ParameterHandle};
 
 /// The most a gain node boosts.
-pub const MAX_GAIN_DB: f32 = 24.0;
+pub const MAX_GAIN_DB: f32 = node_ranges::HIGHEST_GAIN_DB;
 
 /// Passes on the sum of everything that is connected to it.
 pub struct Bus;

@@ -1,7 +1,8 @@
 //! What a node costs the render thread per block. Every case renders a chain of the same node, and
 //! the time over a chain without it is divided over its nodes. Then come what a timeline adds to a
-//! block of the whole graph, over 64 of them, and the time of the whole graph of an engine that plays:
-//! `cargo bench -p streamline-audio --bench node_cost`
+//! block of the whole graph, over 64 of them, the time of the whole graph of an engine that plays,
+//! and what it takes to build that one, off the render thread: `cargo bench -p streamline-audio
+//! --bench node_cost`
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use streamline_audio::crossfader::{CrossfaderHandle, Curve, INPUT_B};
 use streamline_audio::delay::{DelayHandle, MOST_FEEDBACK};
 use streamline_audio::ducker::{DuckerHandle, SIDECHAIN};
 use streamline_audio::eq::{Band, EqHandle};
+use streamline_audio::fade::FadeHandle;
 use streamline_audio::graph::{Graph, GraphBuilder, Node, NodeId};
 use streamline_audio::live_key::LiveKey;
 use streamline_audio::master::{MasterHandle, add_master_bus};
@@ -20,6 +22,7 @@ use streamline_audio::scheduler::{QUEUE_CAPACITY, Scheduler, timeline};
 use streamline_audio::utility::{Bus, GainHandle, add_meter};
 use streamline_audio::xruns::XrunCounters;
 use streamline_audio::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
+use streamline_core::routing::MAX_UTILITY_NODES;
 use streamline_plugin_api::{BusName, HostNode};
 
 const NODES: usize = 64;
@@ -71,8 +74,39 @@ fn chain(mut add: impl FnMut(&mut GraphBuilder, u32) -> NodeId) -> Graph {
     builder.compile(output_node).unwrap()
 }
 
-/// Four players into the buses that `add_buses` makes, which gives where they go and the output node.
+/// The time of the second block of a chain of buses on connections that fade in. A fade is over
+/// after it, so every one takes a graph of its own.
+fn fades_time() -> Duration {
+    let second_block = || {
+        let mut builder = GraphBuilder::new();
+        let mut last = builder.add(Noise::new());
+        for _ in 0..NODES {
+            let node = builder.add(Bus);
+            let edge = builder.connect(last, node);
+            builder.fade_in(edge, &FadeHandle::silent());
+            last = node;
+        }
+        let output_node = builder.add(Bus);
+        builder.connect(last, output_node);
+        let mut graph = builder.compile(output_node).unwrap();
+        graph.render();
+        let started = Instant::now();
+        graph.render();
+        black_box(graph.output());
+        started.elapsed()
+    };
+    let mut times: Vec<Duration> = (0..10 * ROUNDS).map(|_| second_block()).collect();
+    times.sort();
+    times[times.len() / 2]
+}
+
+/// Four players into the buses that `add_buses` makes, which gives where they go and the output
+/// node.
 fn players_time(add_buses: impl FnOnce(&mut GraphBuilder) -> (Vec<NodeId>, NodeId)) -> Duration {
+    block_time(players_graph(add_buses), |_| {})
+}
+
+fn players_graph(add_buses: impl FnOnce(&mut GraphBuilder) -> (Vec<NodeId>, NodeId)) -> Graph {
     let mut builder = GraphBuilder::new();
     let (targets, output_node) = add_buses(&mut builder);
     for stable_id in 0..4 {
@@ -81,7 +115,33 @@ fn players_time(add_buses: impl FnOnce(&mut GraphBuilder) -> (Vec<NodeId>, NodeI
             builder.connect(player, *target);
         }
     }
-    block_time(builder.compile(output_node).unwrap(), |_| {})
+    builder.compile(output_node).unwrap()
+}
+
+/// As many nodes as a layout can have, of the kind that takes the most time, between four players
+/// and all the buses. Everything goes to everything after it.
+fn largest_layout_time() -> Duration {
+    let eqs: Vec<EqHandle> = (0..MAX_UTILITY_NODES)
+        .map(|_| EqHandle::default())
+        .collect();
+    let graph = players_graph(|builder| {
+        let (mut targets, output_node) = add_buses(builder, MAX_NAMED_BUSES);
+        for eq in &eqs {
+            let node = builder.add(eq.node());
+            for target in &targets {
+                builder.connect(node, *target);
+            }
+            targets.push(node);
+        }
+        (targets, output_node)
+    });
+    timeline_block_time(graph, |_, block| {
+        for eq in &eqs {
+            for band in [Band::Low, Band::Mid, Band::High] {
+                eq.set_gain_db(band, if block % 2 == 0 { -0.1 } else { 0.0 });
+            }
+        }
+    })
 }
 
 /// The master and the monitor, and as many named buses that go to both of them.
@@ -266,6 +326,7 @@ fn main() {
             "bus",
             block_time(chain(|builder, _| builder.add(Bus)), |_| {}),
         ),
+        ("bus on a connection that fades", fades_time()),
         ("gain", block_time(gain_chain(), |_| {})),
         (
             "gain, always in a ramp",
@@ -380,6 +441,10 @@ fn main() {
             "4 players into those and all the named buses, which go to both",
             players_time(|builder| add_buses(builder, MAX_NAMED_BUSES)),
         ),
+        (
+            "4 players and the largest layout there can be",
+            largest_layout_time(),
+        ),
     ];
     let block_nanos = BLOCK_FRAMES as f64 / f64::from(SAMPLE_RATE) * 1e9;
     for (name, cost) in node_costs.into_iter().chain(timeline_costs) {
@@ -396,4 +461,11 @@ fn main() {
             nanos / block_nanos * 100.0
         );
     }
+    let build_time = median_time(|_| {
+        black_box(players_graph(|builder| add_buses(builder, MAX_NAMED_BUSES)));
+    });
+    println!(
+        "the graph with all the named buses takes this long to build: {} µs",
+        build_time.as_micros()
+    );
 }

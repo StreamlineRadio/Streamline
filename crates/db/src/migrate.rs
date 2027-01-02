@@ -294,6 +294,19 @@ mod tests {
     }
 
     #[test]
+    fn a_migration_that_arrives_after_a_later_one_is_refused() {
+        const V3: (&str, &str) = ("V3__later", "CREATE TABLE later (title TEXT);");
+        let (_dir, path) = temp_db();
+        let mut conn = Connection::open(&path).unwrap();
+        run(&mut conn, runner(&[V1, V3])).unwrap();
+
+        let result = run(&mut conn, runner(&[V1, V2, V3]));
+
+        assert!(matches!(result, Err(Error::Migration(_))));
+        assert_eq!(versions(&conn), [1, 3]);
+    }
+
+    #[test]
     fn backup_includes_writes_still_in_the_wal() {
         let (dir, path) = temp_db();
         let conn = crate::open(&path).unwrap();

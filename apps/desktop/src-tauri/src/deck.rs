@@ -1130,7 +1130,8 @@ pub(crate) mod tests {
     use std::time::Instant;
 
     use streamline_broadcast::audio::RunningEngine;
-    use streamline_broadcast::test_host::null_engine;
+    use streamline_broadcast::test_host::{deck_routing, null_engine};
+    use streamline_core::routing::Routing;
     use streamline_core::store::{QUEUE_CAPACITY, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
     use streamline_media::{Clock, ReadGate};
@@ -1258,7 +1259,7 @@ pub(crate) mod tests {
             let deck = Arc::new(DeckControl::new(shared, INSTANCE, "A", media_deck));
             let engine = null_engine(&store, &toasts);
             let player = engine.new_player(INSTANCE, deck.player());
-            engine.set_players(vec![player.clone()]);
+            engine.set_players(vec![player.clone()], &deck_routing([INSTANCE]));
             let subscription = store.subscribe(QUEUE_CAPACITY);
             deck.start(runtime.handle(), player.meter());
             Self {
@@ -2555,7 +2556,7 @@ pub(crate) mod tests {
         });
         assert_eq!(source(&rig), Some((INSTANCE.to_owned(), playing)));
 
-        rig.engine.set_players(Vec::new());
+        rig.engine.set_players(Vec::new(), &Routing::default());
         rig.deck.remove();
         assert_eq!(source(&rig), None);
     }
@@ -3258,7 +3259,7 @@ pub(crate) mod tests {
         rig.drop_file(&fixture("wav.wav"), false).unwrap();
         rig.wait_until_loaded("wav");
         let looking_up = rig.deck.ask(false).unwrap();
-        rig.engine.set_players(Vec::new());
+        rig.engine.set_players(Vec::new(), &Routing::default());
 
         rig.deck.remove();
         rig.deck.play();

@@ -20,6 +20,7 @@ mod drift;
 pub mod ducker;
 pub mod engine;
 pub mod eq;
+pub mod fade;
 pub mod fan_out;
 mod follow;
 #[cfg(test)]

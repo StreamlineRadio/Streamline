@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_utils::atomic::AtomicCell;
+use streamline_core::node_ranges::{self, clamp};
 
 use crate::graph::Node;
 use crate::live_key::LiveKey;
@@ -61,7 +62,7 @@ impl DuckerHandle {
     /// From which peak on it hears the sidechain, from -70 to 0 dBFS. A new Ducker has -40.
     pub fn set_threshold_db(&self, threshold_db: f32) {
         if !threshold_db.is_nan() {
-            let threshold = amplitude_of(threshold_db.clamp(-70.0, 0.0));
+            let threshold = amplitude_of(clamp(threshold_db, &node_ranges::DUCKER_THRESHOLD_DB));
             self.shared.threshold.store(threshold);
         }
     }
@@ -69,12 +70,13 @@ impl DuckerHandle {
     /// The gain while it hears the sidechain, from -60 to 0 dB. A new Ducker has -12. A change
     /// ramps over 10 ms.
     pub fn set_depth_db(&self, depth_db: f32) {
-        self.depth.set(amplitude_of(depth_db.clamp(-60.0, 0.0)));
+        self.depth
+            .set(amplitude_of(clamp(depth_db, &node_ranges::DUCKER_DEPTH_DB)));
     }
 
     /// How long the gain takes to get to the depth, from 5 ms to 1 s. A new Ducker has 10 ms.
     pub fn set_attack(&self, attack: Duration) {
-        let attack = attack.clamp(Duration::from_millis(5), Duration::from_secs(1));
+        let attack = clamp(attack, &node_ranges::DUCKER_ATTACK);
         self.shared.attack_step.store(step_of(attack));
     }
 
@@ -82,14 +84,14 @@ impl DuckerHandle {
     /// A new Ducker has 300 ms. With less than 50 ms, the gain would go up and down between the
     /// peaks of a tone of 20 Hz.
     pub fn set_hold(&self, hold: Duration) {
-        let hold = hold.clamp(Duration::from_millis(50), Duration::from_secs(5));
+        let hold = clamp(hold, &node_ranges::DUCKER_HOLD);
         self.shared.hold_frames.store(frames_in(hold));
     }
 
     /// How long the gain takes to come back from the depth, from 50 ms to 10 s. A new Ducker has
     /// 500 ms.
     pub fn set_release(&self, release: Duration) {
-        let release = release.clamp(Duration::from_millis(50), Duration::from_secs(10));
+        let release = clamp(release, &node_ranges::DUCKER_RELEASE);
         self.shared.release_step.store(step_of(release));
     }
 

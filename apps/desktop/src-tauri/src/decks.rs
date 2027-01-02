@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use streamline_audio::playhead::DECK_INTERFACE;
 use streamline_broadcast::audio::{AudioEngine, EnginePlayer};
 use streamline_core::layouts::{DECK_MODULE_ID, Layout, Layouts, deck_letter};
+use streamline_core::routing;
 use streamline_media::{Deck, DeckOutput};
 use tokio::runtime::Handle;
 
@@ -62,6 +63,7 @@ impl Decks {
         runtime: Handle,
         new_deck: impl Fn() -> io::Result<(Deck, DeckOutput)> + Send + Sync + 'static,
     ) -> Self {
+        routing::register_interface(&shared.store);
         Self {
             shared,
             audio_engine,
@@ -110,18 +112,24 @@ impl Decks {
         songs
     }
 
-    /// Gives every Deck window of the active layout a deck: the decks of the windows that stay play
-    /// on, a window that comes gets a new, empty one, and the deck of one that left stops with a
-    /// ramp of 5 ms, so it doesn't click. Blocks for a block or two, longer when the engine stalls
-    /// or a device opens, so it runs off the async threads. A deck that can't start says so in its
-    /// window, and gets another try at the next change of the layout.
+    /// Gives every Deck window of the active layout a deck, connected as the routing of the layout
+    /// says: the decks of the windows that stay play on, a window that comes gets a new, empty one,
+    /// and the deck of one that left stops with a ramp of 5 ms, so it doesn't click. Blocks for a
+    /// block or two, longer when the engine stalls or a device opens, so it runs off the async
+    /// threads. A deck that can't start says so in its window, and gets another try at the next
+    /// change of the layout. The store has the routing from then on.
     pub fn follow(&self) {
         let mut following = lock(&self.following);
         if following.stopped {
             return;
         }
-        let layout = self.layouts.active().filter(|_| !following.turned_off);
-        let windows = deck_windows(layout);
+        let layout = self.layouts.active();
+        // What is connected to a Deck that is off stays, and is silent.
+        let routing = layout
+            .as_ref()
+            .map(|layout| layout.routing.clone())
+            .unwrap_or_default();
+        let windows = deck_windows(layout.filter(|_| !following.turned_off));
         following.not_started.retain(|window_id| {
             let stays = windows.iter().any(|window| window.id == *window_id);
             if !stays {
@@ -163,15 +171,13 @@ impl Decks {
                 }
             }
         }
-        if leaving.is_empty() && added.is_empty() {
-            return;
-        }
         let mut players: Vec<EnginePlayer> = lock(&self.open)
             .iter()
             .map(|deck| deck.player.clone())
             .collect();
         players.extend(added.iter().map(|deck| deck.player.clone()));
-        self.audio_engine.set_players(players);
+        self.audio_engine.set_players(players, &routing);
+        routing.publish(&self.shared.store);
         for deck in &added {
             deck.control.start(&self.runtime, deck.player.meter());
         }
@@ -263,16 +269,19 @@ pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::mpsc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use serde::Serialize;
     use serde::de::DeserializeOwned;
     use serde_json::{Map, Value, json};
+    use streamline_audio::{Block, SILENCE};
     use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::now_playing;
     use streamline_broadcast::test_host::null_engine;
     use streamline_core::layouts::{LIBRARY_MODULE_ID, LayoutError, ModuleInstance, SAVE_DEBOUNCE};
     use streamline_core::lifecycle::Lifecycle;
+    use streamline_core::routing::{Endpoint, NodeId, OUT, Routing};
     use streamline_core::store::{QUEUE_CAPACITY, Store, StoreMessage, Subscription};
     use streamline_core::toasts::{self, Toasts};
     use streamline_db::Writer;
@@ -573,6 +582,7 @@ pub(crate) mod tests {
             created_at: 1,
             updated_at: 1,
             instances: (1..).zip(windows).map(window).collect(),
+            routing: Routing::default(),
         }
     }
 
@@ -752,6 +762,37 @@ pub(crate) mod tests {
         });
         assert_eq!(after["loadId"], before["loadId"]);
         assert_eq!(after["meter"], before["meter"]);
+    }
+
+    #[test]
+    fn a_deck_that_plays_goes_where_the_layout_connects_it() {
+        let rig = Rig::new();
+        rig.save(&[("deck-a", "A")]).unwrap();
+        let song = long_song(rig.directory.path(), "loud");
+        let mut wav = std::fs::read(&song).unwrap();
+        wav[44..].fill(0x10);
+        std::fs::write(&song, wav).unwrap();
+        rig.drop_file("deck-a", &song, true).unwrap();
+        let mut encoder = rig.engine.add_tap(1).unwrap();
+        let mut wait_for_the_master = |what: &str, is_there: fn(&Block) -> bool| {
+            let deadline = Instant::now() + WAIT;
+            while !encoder.pop().as_ref().is_some_and(is_there) {
+                assert!(Instant::now() < deadline, "{what} never comes");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_for_the_master("sound", |block| *block != SILENCE);
+
+        let mut nowhere = layout("main", &[("deck-a", "A")]);
+        let deck = NodeId::Module("deck-a".to_owned());
+        nowhere.routing.manual_ports = vec![Endpoint::new(deck, OUT)];
+        rig.layouts.save(nowhere).unwrap();
+        rig.decks.follow();
+        wait_for_the_master("silence", |block| *block == SILENCE);
+        assert_eq!(rig.state("deck-a")["isPlaying"], true);
+
+        rig.save(&[("deck-a", "A")]).unwrap();
+        wait_for_the_master("sound", |block| *block != SILENCE);
     }
 
     #[test]

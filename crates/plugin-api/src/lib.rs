@@ -17,7 +17,7 @@ mod text;
 
 use semver::Version;
 
-pub use host_node::{BusName, HostNode, InvalidBusName, InvalidHostNode};
+pub use host_node::{BusName, HostNode, InvalidBusName, InvalidHostNode, MAX_NAMED_BUSES};
 pub use interface::{Access, InterfaceId, InvalidInterfaceId};
 pub use manifest::{
     Choice, Kind, MAX_MANIFEST_BYTES, Manifest, ManifestError, Port, PortKind, Requirement,

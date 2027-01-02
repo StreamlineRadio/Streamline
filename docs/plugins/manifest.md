@@ -234,7 +234,13 @@ A `sidechain` is an input your module only listens to. A plugin that turns the m
 
 A module has 50 ports at most.
 
-Streamline checks the ports, but doesn't connect them yet (#203).
+The connections of your ports are part of the layout. They are saved with it and are in its export:
+
+- When the user turns your module off, or it crashes, its connections stay and are silent. They work again when your module does.
+- When the user closes a window of your module, the connections of that window go.
+- A connection that would make a loop is refused. For that check, everything that goes into your module comes out of all its outputs again, what goes into a sidechain too.
+
+The app has the ports of your module, but there is no way yet to send sound through them (#275 and #953) or to say where they want to be connected (#270).
 
 ## Host API versions
 

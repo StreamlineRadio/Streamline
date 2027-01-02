@@ -23,6 +23,7 @@ use crate::delay::DelayHandle;
 use crate::ducker::{DuckerHandle, SIDECHAIN};
 use crate::engine::{Clock, Engine};
 use crate::eq::{Band, EqHandle};
+use crate::fade::FadeHandle;
 use crate::fan_out::FanOut;
 use crate::graph::{Graph, GraphBuilder, Node, swap_channel};
 use crate::input_port::InputPort;
@@ -45,7 +46,7 @@ use crate::test_device::{DEVICE_THREAD, microphone, silent_device};
 use crate::test_nodes::{Constant, FreedOn, Gain, RampedGain, Sine, constant_graph};
 use crate::utility::{Bus, GainHandle, add_meter};
 use crate::xruns::XrunCounters;
-use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE};
+use crate::{BLOCK_FRAMES, Block, CHANNELS, SAMPLE_RATE, SILENCE};
 
 fn allocations_in(work: impl FnOnce()) -> u32 {
     reset_violation_count();
@@ -224,6 +225,39 @@ fn the_utility_nodes_do_not_allocate_also_when_a_ramp_goes_on_in_a_new_graph() {
         0
     );
     assert_eq!(*current.output(), [[0.5; BLOCK_FRAMES]; CHANNELS]);
+}
+
+#[test]
+fn a_connection_that_fades_does_not_allocate_also_when_it_turns_around_in_a_new_graph() {
+    let fade = FadeHandle::silent();
+    let fading_graph = |comes: bool| {
+        let mut builder = GraphBuilder::new();
+        let source = builder.add(Constant(0.5));
+        let output_node = builder.add(Bus);
+        let edge = builder.connect(source, output_node);
+        if comes {
+            builder.fade_in(edge, &fade);
+        } else {
+            builder.fade_out(edge, &fade);
+        }
+        builder.compile(output_node).unwrap()
+    };
+    let mut current = Box::new(fading_graph(true));
+    let (mut sender, mut receiver) = swap_channel(uncollected());
+    sender.send(fading_graph(false));
+
+    assert_eq!(
+        allocations_in(|| {
+            current.render();
+            receiver.swap_in(&mut current);
+            for _ in 0..3 {
+                current.render();
+            }
+        }),
+        0
+    );
+    assert!(current.fades().are_over());
+    assert_eq!(*current.output(), SILENCE);
 }
 
 #[test]

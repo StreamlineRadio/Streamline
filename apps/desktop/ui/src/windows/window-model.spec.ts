@@ -56,7 +56,15 @@ function instance(id: string, overrides: Partial<ModuleInstance> = {}): ModuleIn
 }
 
 function layoutOf(...instances: ModuleInstance[]): Layout {
-	return { id: 'main', name: 'Main', isActive: true, createdAt: 0, updatedAt: 0, instances };
+	return {
+		id: 'main',
+		name: 'Main',
+		isActive: true,
+		createdAt: 0,
+		updatedAt: 0,
+		instances,
+		routing: { buses: [], nodes: [], edges: [], manualPorts: [] }
+	};
 }
 
 async function loadModel(...instances: ModuleInstance[]) {

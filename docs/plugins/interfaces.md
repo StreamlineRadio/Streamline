@@ -249,7 +249,7 @@ A page that you read while the list changes can miss a song or have one twice. R
 
 ## streamline:master@1
 
-The mix of all decks: what every encoder and the local output get. It has one instance, `master`, which is always there. It has no commands, no events and no other state than its level.
+The mix that every encoder gets. What this computer plays is another mix, the monitor, so sound can be in one of them and not in the other. It has one instance, `master`, which is always there. It has no commands, no events and no other state than its level.
 
 | Field   | Type   | What it is                                                                                                                                       |
 | ------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |

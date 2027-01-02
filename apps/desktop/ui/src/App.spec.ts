@@ -363,13 +363,20 @@ describe('App', () => {
 	describe('adding and closing windows', () => {
 		const size = { width: 480, height: 208 };
 		const installed = {
-			'streamline.deck': { builtIn: true, enabled: true, hidden: false, windowSize: size },
+			'streamline.deck': {
+				builtIn: true,
+				enabled: true,
+				hidden: false,
+				windowSize: size,
+				ports: [{ name: 'out', label: null, kind: 'output' as const }]
+			},
 			'com.alice.jingles': {
 				builtIn: false,
 				enabled: true,
 				hidden: false,
 				name: { en: 'Jingles' },
-				windowSize: size
+				windowSize: size,
+				ports: []
 			}
 		};
 		const window = (id: string, moduleId: string): ModuleInstance => ({

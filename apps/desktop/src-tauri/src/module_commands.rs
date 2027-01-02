@@ -176,8 +176,8 @@ pub async fn module_drag_input<R: Runtime>(
 }
 
 /// Turns a module on or off. Its windows go away and come back in their place. Returns false when
-/// the module stays on, because the user said no: turning off a Deck that plays or Encoders that
-/// are on air asks first.
+/// the module stays on, because the user said no: turning off a Deck that plays, Encoders that are
+/// on air, a Local Output with a window and an open device or a Microphone that is on air asks first.
 #[tauri::command]
 pub async fn module_set_enabled<R: Runtime>(
     webview: Webview<R>,
@@ -193,7 +193,8 @@ pub async fn module_set_enabled<R: Runtime>(
     Ok(is_done)
 }
 
-/// Hides the windows of a module, which runs on, or shows them in their place again.
+/// Hides the windows of a module, which runs on, or shows them in their place again. A microphone that
+/// is on air goes off when its window hides.
 #[tauri::command]
 pub async fn module_set_hidden<R: Runtime>(
     webview: Webview<R>,

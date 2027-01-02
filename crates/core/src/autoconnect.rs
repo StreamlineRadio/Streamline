@@ -8,14 +8,15 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use specta::Type;
 use streamline_db::module_instances::ModuleInstance;
 use streamline_plugin_api::{Connect, Manifest, PortKind, Target, interfaces};
 
-use crate::layouts::DECK_MODULE_ID;
+use crate::layouts::{DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID};
 use crate::routing::{
-    BuiltInPort, Edge, Endpoint, HostNode, IN, NodeId, OUT, Origin, Routing, TargetKind,
-    built_in_ports, comes_after,
+    BuiltInPort, BuiltInTargets, Edge, Endpoint, HostNode, IN, MONITOR_OUTPUT, NodeId, OUT, Origin,
+    Routing, TargetKind, built_in_ports, comes_after,
 };
 
 const MASTER: NodeId = NodeId::Host(HostNode::Master);
@@ -198,6 +199,8 @@ struct ModulePort<'a> {
     end: Endpoint,
     kind: PortKind,
     connect: Option<Cow<'a, Connect>>,
+    /// The only window that a module in `connect` stands for.
+    only_in: Option<NodeId>,
 }
 
 /// The windows in the order of the layout, and then the modules without one, by their id.
@@ -215,6 +218,7 @@ fn modules<'a>(
                     end: Endpoint::new(node.clone(), port.name.as_str()),
                     kind: port.kind,
                     connect: port.connect.as_ref().map(Cow::Borrowed),
+                    only_in: None,
                 })
                 .collect(),
         ),
@@ -227,7 +231,7 @@ fn modules<'a>(
         let id = window.module_id.as_str();
         let built_in = built_in_ports(id);
         if !built_in.is_empty() {
-            return Module::built_in(node, id, built_in);
+            return Module::built_in(node, window, built_in);
         }
         match plugins.read.get(id) {
             Some(plugin) => of_plugin(node, id, plugin),
@@ -270,13 +274,28 @@ impl<'a> Module<'a> {
         }
     }
 
-    fn built_in(node: NodeId, id: &'a str, ports: &[BuiltInPort]) -> Self {
+    fn built_in(node: NodeId, window: &'a ModuleInstance, ports: &[BuiltInPort]) -> Self {
+        let id = window.module_id.as_str();
         let ports = ports.iter().map(|port| {
-            let targets = port.connects_to.iter().cloned().map(Target::Host);
+            let (connect, only_in) = match port.connects_to {
+                BuiltInTargets::Hosts(nodes) => {
+                    let targets = nodes.iter().cloned().map(Target::Host);
+                    (Connect::All(targets.collect()), None)
+                }
+                BuiltInTargets::OneLocalOutput => {
+                    let output = LOCAL_OUTPUT_MODULE_ID.parse();
+                    let connect = Connect::FirstOf {
+                        first_of: vec![output.expect("it is a module")],
+                        otherwise: vec![Target::Nothing],
+                    };
+                    (connect, monitor_output(window))
+                }
+            };
             ModulePort {
                 end: Endpoint::new(node.clone(), port.name),
                 kind: port.kind,
-                connect: Some(Cow::Owned(Connect::All(targets.collect()))),
+                connect: Some(Cow::Owned(connect)),
+                only_in,
             }
         });
         Module {
@@ -301,6 +320,13 @@ impl<'a> Module<'a> {
             Target::Host(_) | Target::Nothing => false,
         }
     }
+}
+
+/// The Local Output window that the user picked in this Microphone window.
+fn monitor_output(window: &ModuleInstance) -> Option<NodeId> {
+    let settings: Value = serde_json::from_str(&window.settings_json).ok()?;
+    let output = settings.get(MONITOR_OUTPUT)?.as_str()?;
+    Some(NodeId::Module(output.to_owned()))
 }
 
 impl ModulePort<'_> {
@@ -481,6 +507,7 @@ impl Connector<'_> {
             .modules
             .iter()
             .filter(|module| module.is_named_by(target))
+            .filter(|module| port.only_in.as_ref().is_none_or(|it| module.node == *it))
         {
             match &module.ports {
                 Some(ports) => {
@@ -906,7 +933,6 @@ mod tests {
         studio.assert_connected(&[
             "mic → ducker",
             "mic → host:master",
-            "mic#monitor → host:monitor",
             "deck → host:master",
             "deck → host:monitor",
             "deck → tap",
@@ -1236,6 +1262,7 @@ mod tests {
         let ports = PLAIN_IN.to_owned() + PLAIN_OUT;
         let mut studio =
             Studio::new(&[("mic", MICROPHONE_MODULE_ID), ("fx", MIXER)]).with(MIXER, &ports);
+        studio.take_over("mic#monitor", "host:monitor");
         studio.take_over("host:monitor", "fx");
         studio.take_over("fx", "host:master");
         studio.settle();

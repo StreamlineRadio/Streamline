@@ -7,16 +7,17 @@
 //! page starts loading: the wait ends without an answer, which counts as cancelling. A dialog the
 //! webview never shows is closed the same way by whoever waits on it.
 //!
-//! A dialog carries Paraglide message keys, never display text: the webview resolves them in the
-//! user's language.
+//! A dialog carries Paraglide message keys and the params of its message, never display text: the
+//! webview resolves them in the user's language.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 use specta::Type;
+use specta_typescript::Unknown;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -52,6 +53,7 @@ pub struct DialogButton {
 pub struct Dialog {
     title_key: String,
     message_key: String,
+    params: Map<String, Value>,
     buttons: Vec<DialogButton>,
     cancel_choice: String,
     is_warning: bool,
@@ -69,10 +71,17 @@ impl Dialog {
         Self {
             title_key: title_key.into(),
             message_key: message_key.into(),
+            params: Map::new(),
             buttons: Vec::new(),
             cancel_choice: cancel_choice.into(),
             is_warning: false,
         }
+    }
+
+    /// A value the message takes, under the name it has there.
+    pub fn param(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.params.insert(name.into(), value.into());
+        self
     }
 
     /// Has the message in red, for a choice that takes something away at once.
@@ -109,6 +118,9 @@ pub struct OpenDialog {
     pub id: DialogId,
     pub title_key: String,
     pub message_key: String,
+    /// The values the message takes.
+    #[specta(type = BTreeMap<String, Unknown>)]
+    pub params: Map<String, Value>,
     pub buttons: Vec<DialogButton>,
     pub cancel_choice: String,
     /// The message is in red.
@@ -152,6 +164,7 @@ impl Dialogs {
             id: dialog_id,
             title_key: dialog.title_key,
             message_key: dialog.message_key,
+            params: dialog.params,
             buttons: dialog.buttons,
             cancel_choice: dialog.cancel_choice,
             is_warning: dialog.is_warning,
@@ -413,7 +426,7 @@ mod tests {
         let subscription = store.subscribe(QUEUE_CAPACITY);
         let mut mirror = StoreMirror::default();
 
-        let (dialog_id, _answer, _) = dialogs.open(quit_dialog());
+        let (dialog_id, _answer, _) = dialogs.open(quit_dialog().param("server", "Main"));
 
         assert_eq!(
             open_in(&subscription, &mut mirror),
@@ -421,6 +434,7 @@ mod tests {
                 id: dialog_id,
                 title_key: "quit_title".into(),
                 message_key: "quit_message".into(),
+                params: Map::from_iter([("server".to_owned(), json!("Main"))]),
                 buttons: vec![
                     DialogButton {
                         choice: "quit".into(),
@@ -483,6 +497,7 @@ mod tests {
                 "id": dialog_id,
                 "titleKey": "quit_title",
                 "messageKey": "quit_message",
+                "params": {},
                 "buttons": [
                     {"choice": "quit", "labelKey": "quit_button", "isDanger": false},
                     {"choice": "cancel", "labelKey": "cancel_button", "isDanger": false}

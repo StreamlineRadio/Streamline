@@ -15,7 +15,14 @@ export const OUTPUT_NAME = 'streamline-e2e-output';
 /** The programs of the packages `pipewire` and `wireplumber`. */
 const PROGRAMS = ['pipewire', 'wireplumber', 'pw-cli', 'pw-metadata'];
 
-/** PipeWire without a module or a library that knows sound cards. */
+/** What has the same group goes by the same clock. */
+const MICROPHONES_GROUP = 'streamline-e2e-microphones';
+
+/**
+ * PipeWire without a module or a library that knows sound cards. The microphones go by the clock that
+ * is the only object here. A tone that goes by its own clock stands still for good ("out of buffers")
+ * the first time that a busy machine is late for it.
+ */
 const PIPEWIRE_CONFIG = `
 context.properties = { core.daemon = true core.name = pipewire-0 }
 context.spa-libs = {
@@ -32,6 +39,17 @@ context.modules = [
 	{ name = libpipewire-module-access }
 	{ name = libpipewire-module-adapter }
 	{ name = libpipewire-module-link-factory }
+]
+context.objects = [
+	{
+		factory = spa-node-factory
+		args = {
+			factory.name = support.node.driver
+			node.name = streamline-e2e-clock
+			node.group = ${MICROPHONES_GROUP}
+			priority.driver = 30000
+		}
+	}
 ]
 `;
 
@@ -50,6 +68,7 @@ const microphoneProperties = (name: string) => `{
 	factory.name = audiotestsrc
 	node.name = ${name}
 	node.description = "${name}"
+	node.group = ${MICROPHONES_GROUP}
 	media.class = Audio/Source
 	audio.channels = 1
 	audio.position = [ MONO ]

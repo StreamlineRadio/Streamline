@@ -1443,18 +1443,24 @@ fn a_microphone_is_on_the_stream_only_while_its_button_is_down() {
     let windows = [
         ("mic", MICROPHONE_MODULE_ID),
         (SPEAKERS, LOCAL_OUTPUT_MODULE_ID),
+        ("phones", LOCAL_OUTPUT_MODULE_ID),
     ];
     let routing = default_routing(windows);
+    studio.set_devices(vec![
+        device(0, &[(SPEAKERS, 1.0)]),
+        device(1, &[("phones", 1.0)]),
+    ]);
 
     studio.change(&[], &routing);
     assert_silent(&studio.playback.stream);
     assert_silent(&studio.playback.outputs);
 
-    // Its DJ hears it, and nobody else.
+    // Its DJ hears it, in the first Local Output only, and nobody else.
     on_air.set_self_monitor(true);
     studio.listen();
     assert_silent(&studio.playback.stream);
-    assert_fades(&studio.playback.outputs, 0.0, LEVEL);
+    assert_ramps(&studio.playback.outputs, 0.0, LEVEL);
+    assert_silent(&studio.playback.phones);
 
     // A new graph changes nothing about that.
     let deck = studio.playing_deck("a");
@@ -1469,11 +1475,12 @@ fn a_microphone_is_on_the_stream_only_while_its_button_is_down() {
     assert_stays(&studio.playback.outputs, LEVEL);
     studio.change(&[], &routing);
     assert_stays(&studio.playback.stream, LEVEL);
+    assert_silent(&studio.playback.phones);
 
     on_air.set_gain_db(None);
     studio.listen();
     assert_fades(&studio.playback.stream, LEVEL, 0.0);
-    assert_fades(&studio.playback.outputs, LEVEL, 0.0);
+    assert_ramps(&studio.playback.outputs, LEVEL, 0.0);
     on_air.set_gain_db(Some(0.0));
     studio.listen();
 

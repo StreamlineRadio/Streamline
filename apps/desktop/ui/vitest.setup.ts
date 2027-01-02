@@ -11,6 +11,9 @@ globalThis.ResizeObserver ??= class {
 Element.prototype.scrollTo ??= () => {};
 Element.prototype.scrollIntoView ??= () => {};
 
+// And it has no pointers that an element could capture.
+Element.prototype.setPointerCapture ??= () => {};
+
 // jsdom lacks the Web Animations API that Svelte 5 transitions use. This stub ends every animation
 // at once, so what `out:` takes away is gone in component tests.
 if (!Element.prototype.animate) {

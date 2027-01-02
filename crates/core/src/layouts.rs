@@ -118,6 +118,7 @@ pub fn built_in_window_size(module_id: &str) -> Option<WindowSize> {
         LIBRARY_MODULE_ID => (472, 608),
         LOCAL_OUTPUT_MODULE_ID => (480, 168),
         ENCODERS_MODULE_ID => (480, 200),
+        MICROPHONE_MODULE_ID => (320, 368),
         _ => return None,
     };
     Some(WindowSize { width, height })
@@ -683,12 +684,22 @@ impl Layouts {
         saved
     }
 
-    /// Changes one module window and schedules a save. Does nothing when no layout in memory has it.
-    pub fn update_instance(&self, instance_id: &str, patch: InstancePatch) {
-        self.change(&mut lock(&self.inner.state), |layout| {
+    /// Changes one module window and schedules a save. Does nothing when no layout in memory has it. True
+    /// when the active layout has other connections by that: the user can choose one in the settings of a
+    /// window.
+    pub fn update_instance(&self, instance_id: &str, patch: InstancePatch) -> bool {
+        let mut state = lock(&self.inner.state);
+        let around = state.around.clone();
+        let has_others = self.change(&mut state, |layout| {
             patch.apply(layout.instance_mut(instance_id)?);
-            Some(())
+            if patch.settings_json.is_none() {
+                return Some(false);
+            }
+            let before = layout.routing.clone();
+            layout.settle(&around);
+            Some(layout.is_active && !has_same_edges(&before, &layout.routing))
         });
+        has_others == Some(true)
     }
 
     /// Keeps one value in the settings of a module window, for the host, and schedules a save. Does
@@ -2379,6 +2390,38 @@ mod tests {
             let renamed = layouts.rename_instance("main-0", &name);
             assert_eq!(renamed, Some(kept), "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_microphone_that_gets_another_local_output_for_its_dj_goes_there_at_once() {
+        let fixture = running();
+        let layouts = fixture.open(Duration::from_secs(3600));
+        let mut main = layout("main", true);
+        main.instances = vec![
+            instance("booth", LOCAL_OUTPUT_MODULE_ID, ""),
+            instance("phones", LOCAL_OUTPUT_MODULE_ID, ""),
+            instance("mic", MICROPHONE_MODULE_ID, ""),
+        ];
+        layouts.save(main).unwrap();
+        let settings = |settings: &str| InstancePatch {
+            settings_json: Some(settings.to_owned()),
+            ..InstancePatch::default()
+        };
+        let heard_in = || {
+            let edges = layouts.active().unwrap().routing.edges;
+            let mut edges = edges.into_iter();
+            let edge = edges.find(|edge| edge.from.port == routing::SELF_MONITOR);
+            edge.map(|edge| edge.to.node.to_string()).unwrap()
+        };
+        assert_eq!(heard_in(), "booth");
+
+        assert!(!layouts.update_instance("mic", move_to(99.0)));
+        assert!(!layouts.update_instance("mic", settings(r#"{"gainDb":3}"#)));
+        assert_eq!(heard_in(), "booth");
+        assert!(layouts.update_instance("mic", settings(r#"{"monitorOutput":"phones"}"#)));
+        assert_eq!(heard_in(), "phones");
+        assert!(layouts.update_instance("mic", settings("{}")));
+        assert_eq!(heard_in(), "booth");
     }
 
     #[test]

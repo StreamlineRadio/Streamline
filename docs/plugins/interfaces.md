@@ -255,6 +255,50 @@ The mix that an encoder gets, unless the user picks another input for it. What t
 | ------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `level` | object | Live, so at most 30 times a second. `{peak: [left, right], rms: [left, right]}`, linear. 1 is 0 dBFS. To show it, use [a meter](./ui.md#meters). |
 
+## streamline:microphone@1
+
+Puts what someone says on air. Every Microphone window is an instance.
+
+The device records for as long as the window is there, also off air. So the first syllable after `pttDown` is on air too, and you don't have to press early.
+
+### Commands
+
+| Command        | What it does                                                                                                                                              |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pttDown()`    | Puts the microphone on air until `pttUp()`, as the talk button does while it is held. It ends a lock, so the next `pttUp()` takes the microphone off air. |
+| `pttUp()`      | Takes the microphone off air, unless it is locked.                                                                                                        |
+| `lock(locked)` | With `true` the microphone stays on air without anyone who holds a button. With `false` a lock ends, and the microphone goes off air.                     |
+
+There is no question to the user before any of these, also not when a stream is on air.
+
+`pttDown()` and `lock(true)` fail with `failed` and the reason `noDevice` when no device records: it is gone, or the system keeps the microphone from the app. More reasons can come. A device that stands still for a moment isn't gone: for a second at most `status` is `missing` then, and the commands work.
+
+There is one talk button, whoever presses it. The user can let go of it in the window while your plugin holds it, and the other way around. To show whether someone is on air, go by `isLive` and not by what you sent.
+
+What your plugin put on air goes off air when your plugin stops, is turned off or crashes. That is not so when the user or another plugin pressed the button or locked the microphone after you.
+
+### State
+
+| Field          | Type             | What it is                                                                                                                                                                             |
+| -------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `isLive`       | boolean          | The microphone is on air: its button is held, or it is locked.                                                                                                                         |
+| `isLocked`     | boolean          | It stays on air without anyone who holds a button.                                                                                                                                     |
+| `status`       | string           | `opening`, `open`, `missing`, or `denied` when the system keeps the microphone from the app. More can come. It only records while this is `open`.                                      |
+| `inputDevice`  | object           | `{id, name}` of the device that is open, or of the one that is missing. `id` is `null` when the microphone uses the default device and there is none, and `name` when nobody knows it. |
+| `channel`      | object           | `{left, right}`: the channels of the device that are heard on each side. They count from 0. One channel on both sides has the same number twice.                                       |
+| `channelCount` | number or `null` | How many channels the device has. `null` while none is open.                                                                                                                           |
+| `bufferFrames` | number or `null` | The buffer of the device. `null` while none is open, or when the device doesn't tell.                                                                                                  |
+
+A microphone whose device is gone goes off air after a second at most, so `isLive` can be `true` for a moment next to `missing`. It never comes back on air by itself.
+
+One field is live:
+
+| Field   | Type   | What it is                                                                                                                       |
+| ------- | ------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `level` | object | `{peak: [left, right], rms: [left, right]}`, linear, after the gain of the microphone, whether it is on air or not. 1 is 0 dBFS. |
+
+It has no events.
+
 ## streamline:now-playing-source@1
 
 Has a title for the listeners. Every Deck window shows this too, under the same id. It has no commands and no events.

@@ -101,7 +101,7 @@ impl Drop for RunningEngine {
 struct Parts {
     engine: Engine,
     _fan_out: FanOut,
-    publishers: PlayerPublishers,
+    publishers: Publishers,
     wiring: Wiring,
 }
 
@@ -133,10 +133,10 @@ impl EnginePlayer {
     }
 }
 
-type PlayerPublisher = Box<dyn FnMut(&[LevelEntry]) + Send>;
-/// What publishes the position and the level of each player, by its node. Only the fan-out thread and
-/// `set_players` take the lock: no real-time thread does.
-type PlayerPublishers = Arc<Mutex<Vec<(u32, PlayerPublisher)>>>;
+type Publisher = Box<dyn FnMut(&[LevelEntry]) + Send>;
+/// What publishes the level of each node, and the position of a player, by its stable id. Only the
+/// fan-out thread and who adds or removes one take the lock: no real-time thread does.
+pub(crate) type Publishers = Arc<Mutex<Vec<(u32, Publisher)>>>;
 
 /// Why the engine didn't start: the toast that tells the user, and the error for the log. A
 /// device that doesn't open is not one: the engine runs on the timer without it.
@@ -286,8 +286,9 @@ impl AudioEngine {
         device_names: Arc<DeviceNames>,
     ) -> Result<Self, StartFailure> {
         let mut wiring = Wiring::new(Buses::new(MasterHandle::default()));
-        let publishers = PlayerPublishers::default();
-        let (fan_out, levels) = start_fan_out(store, &publishers)?;
+        let publishers = Publishers::default();
+        let microphone_levels = Publishers::default();
+        let (fan_out, levels) = start_fan_out(store, &publishers, &microphone_levels)?;
         let timer = ClockState::new();
         let engine_clock = backend.clock(Arc::clone(&timer));
         let clock_choice = engine_clock.choice();
@@ -306,6 +307,7 @@ impl AudioEngine {
             find: find_input,
             next_stable_id: stable_ids_of(&next_node),
             device_names: Arc::clone(&device_names),
+            levels: microphone_levels,
         };
         let microphones =
             Microphones::new(backend, host, engine_inputs, store, Arc::clone(&toasts));
@@ -507,7 +509,7 @@ impl AudioEngine {
         self.next_node.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn player_publisher(&self, player: &EnginePlayer) -> PlayerPublisher {
+    fn player_publisher(&self, player: &EnginePlayer) -> Publisher {
         let heard_clock = self.outputs.heard_clock();
         let source = Arc::clone(&player.player);
         let mut position = playhead_publisher(
@@ -658,23 +660,27 @@ impl Parts {
     }
 }
 
-fn lock_publishers(publishers: &PlayerPublishers) -> MutexGuard<'_, Vec<(u32, PlayerPublisher)>> {
+pub(crate) fn lock_publishers(publishers: &Publishers) -> MutexGuard<'_, Vec<(u32, Publisher)>> {
     publishers.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Publishes the meters, and the position and level of every player, 30 times a second.
+/// Publishes the meters, the position and level of every player, and the level of every microphone, 30
+/// times a second.
 fn start_fan_out(
     store: &Arc<Store>,
-    publishers: &PlayerPublishers,
+    players: &Publishers,
+    microphones: &Publishers,
 ) -> io::Result<(FanOut, LevelWriter)> {
     let mut meters = meter_publisher(Arc::clone(store));
     let mut master_level = master_level_publisher(Arc::clone(store));
-    let publishers = Arc::clone(publishers);
+    let all_publishers = [players, microphones].map(Arc::clone);
     FanOut::start(move |entries| {
         meters(entries);
         master_level(entries);
-        for (_, publish) in lock_publishers(&publishers).iter_mut() {
-            publish(entries);
+        for publishers in &all_publishers {
+            for (_, publish) in lock_publishers(publishers).iter_mut() {
+                publish(entries);
+            }
         }
     })
 }
@@ -1040,8 +1046,10 @@ pub(crate) mod tests {
         stall: &Arc<Stall>,
     ) -> RunningEngine {
         let mut wiring = Wiring::new(Buses::new(MasterHandle::default()));
-        let publishers = PlayerPublishers::default();
-        let (fan_out, levels) = start_fan_out(&host.store, &publishers).unwrap();
+        let publishers = Publishers::default();
+        let microphone_levels = Publishers::default();
+        let (fan_out, levels) =
+            start_fan_out(&host.store, &publishers, &microphone_levels).unwrap();
         let clock = StallableClock {
             timer: TimerClock::new(),
             stall: Arc::clone(stall),
@@ -1057,6 +1065,7 @@ pub(crate) mod tests {
             find: Box::new(|_, _| Err(DeviceError::NoDefaultInput)),
             next_stable_id: stable_ids_of(&next_node),
             device_names: Arc::default(),
+            levels: microphone_levels,
         };
         let toasts = Arc::new(Toasts::new(Arc::clone(&host.store)));
         let microphones = Microphones::new(

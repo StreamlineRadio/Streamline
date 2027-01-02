@@ -1,0 +1,23 @@
+id = "streamline.microphone"
+name = { en = "Microphone", nl = "Microfoon" }
+version = "1.0.0"
+author = "Streamline"
+homepage = "https://github.com/StreamlineRadio/Streamline"
+hostApi = "^1.0.0"
+kind = "window"
+implements = ["streamline:microphone@1"]
+
+[ui]
+defaultSize = { width = 320, height = 368 }
+
+[[ports]]
+name = "out"
+label = { en = "On air", nl = "In de uitzending" }
+type = "output"
+connect = "host:master"
+
+[[ports]]
+name = "monitor"
+label = { en = "What the DJ hears of it", nl = "Wat de dj ervan hoort" }
+type = "output"
+connect = { firstOf = ["streamline.local-output"], else = ["none"] }

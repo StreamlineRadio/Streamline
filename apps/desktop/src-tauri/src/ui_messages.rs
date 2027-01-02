@@ -65,6 +65,17 @@ pub fn text(language: &str, key: &str) -> String {
         .to_owned()
 }
 
+/// The title of a window, as the webview has it in `window-title.ts`: the name of its module,
+/// followed by its own title when it has one.
+pub fn window_title(language: &str, name: &str, title: &str) -> String {
+    if title.is_empty() {
+        return name.to_owned();
+    }
+    text(language, "window_title")
+        .replace("{name}", name)
+        .replace("{title}", title)
+}
+
 /// The first of the `preferred` languages that the app has. They can be tags of the web, such as
 /// `nl-NL`, and locales of Linux, such as `nl_NL.UTF-8`.
 fn pick_locale(preferred: impl IntoIterator<Item = impl AsRef<str>>) -> &'static str {

@@ -21,6 +21,8 @@ mod library_interface;
 mod lifecycle;
 #[cfg(target_os = "linux")]
 mod lost_release;
+mod microphone_commands;
+mod microphone_interface;
 mod module_commands;
 mod module_switches;
 mod module_ui;
@@ -313,6 +315,7 @@ fn main() {
             cache_dir: paths.cache(),
         });
         let named_modules = Arc::clone(&module_lifecycle);
+        let named_microphones = Arc::clone(audio_engine.microphones());
         let named_outputs = Arc::clone(audio_engine.outputs());
         start_decks(
             &lifecycle,
@@ -328,13 +331,19 @@ fn main() {
                 Arc::clone(&toasts),
                 ui_messages::language(),
                 move |module_id| named_modules.name(module_id),
-                move |window_id| named_outputs.device_of(window_id),
+                move |window_id| {
+                    let of_microphone = named_microphones.device_of(window_id);
+                    of_microphone.unwrap_or_else(|| named_outputs.device_of(window_id))
+                },
                 runtime.handle().clone(),
             )),
         )
     });
     if let Some(decks) = &decks {
         deck_interface::provide(&modules, Arc::clone(decks));
+    }
+    if let Some(audio_engine) = &audio_engine {
+        microphone_interface::provide(&modules, audio_engine);
     }
     let library_desk = library_interface::provide(
         &modules,

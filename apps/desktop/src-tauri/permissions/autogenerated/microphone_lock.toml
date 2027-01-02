@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-microphone-lock"
+description = "Enables the microphone_lock command without any pre-configured scope."
+commands.allow = ["microphone_lock"]
+
+[[permission]]
+identifier = "deny-microphone-lock"
+description = "Denies the microphone_lock command without any pre-configured scope."
+commands.deny = ["microphone_lock"]

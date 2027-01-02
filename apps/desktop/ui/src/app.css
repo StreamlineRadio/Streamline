@@ -4,6 +4,7 @@
 @source '../../../../modules/encoders/src';
 @source '../../../../modules/deck/src';
 @source '../../../../modules/local-output/src';
+@source '../../../../modules/microphone/src';
 @source '../../../../modules/library/src';
 
 /* For a module window near its smallest size, where buttons below each other leave no room for a text. */

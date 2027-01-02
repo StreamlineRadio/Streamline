@@ -51,35 +51,47 @@ pub struct BuiltInPort {
     pub name: &'static str,
     pub kind: PortKind,
     /// What the app connects it to.
-    pub(crate) connects_to: &'static [HostNode],
+    pub(crate) connects_to: BuiltInTargets,
 }
+
+#[derive(Debug)]
+pub(crate) enum BuiltInTargets {
+    /// All of these.
+    Hosts(&'static [HostNode]),
+    /// The Local Output that the settings of its window have as [`MONITOR_OUTPUT`], or the first one
+    /// when they have none. Nothing when that one isn't there.
+    OneLocalOutput,
+}
+
+/// The setting of a Microphone window with the id of the Local Output window in which the DJ hears it.
+pub const MONITOR_OUTPUT: &str = "monitorOutput";
 
 /// A song on a deck is streamed and heard.
 const DECK_PORTS: &[BuiltInPort] = &[BuiltInPort {
     name: OUT,
     kind: PortKind::Output,
-    connects_to: &[HostNode::Master, HostNode::Monitor],
+    connects_to: BuiltInTargets::Hosts(&[HostNode::Master, HostNode::Monitor]),
 }];
 
 /// The sound of a Local Output leaves the app, so nothing comes out of it for another node.
 const LOCAL_OUTPUT_PORTS: &[BuiltInPort] = &[BuiltInPort {
     name: IN,
     kind: PortKind::Input,
-    connects_to: &[HostNode::Monitor],
+    connects_to: BuiltInTargets::Hosts(&[HostNode::Monitor]),
 }];
 
-/// What a microphone says on air is streamed. The monitor has it from the other port, so that the DJ
-/// doesn't hear it twice.
+/// What a microphone says on air is streamed. Its DJ hears it from the other port, and in one Local
+/// Output only: every one plays the monitor of the app, and next to a loudspeaker it would howl.
 const MICROPHONE_PORTS: &[BuiltInPort] = &[
     BuiltInPort {
         name: OUT,
         kind: PortKind::Output,
-        connects_to: &[HostNode::Master],
+        connects_to: BuiltInTargets::Hosts(&[HostNode::Master]),
     },
     BuiltInPort {
         name: SELF_MONITOR,
         kind: PortKind::Output,
-        connects_to: &[HostNode::Monitor],
+        connects_to: BuiltInTargets::OneLocalOutput,
     },
 ];
 
@@ -972,23 +984,42 @@ mod tests {
     }
 
     #[test]
-    fn a_microphone_goes_to_the_master_and_what_its_dj_hears_only_to_the_monitor() {
-        let windows = [
-            window("mic", MICROPHONE_MODULE_ID),
-            window("phones", LOCAL_OUTPUT_MODULE_ID),
-        ];
+    fn a_microphone_goes_to_the_master_and_what_its_dj_hears_only_to_one_local_output() {
+        let picks = |output: &str| ModuleInstance {
+            settings_json: json!({"selfMonitor": true, "monitorOutput": output}).to_string(),
+            ..window("mic", MICROPHONE_MODULE_ID)
+        };
+        let nobody_picked = window("mic", MICROPHONE_MODULE_ID);
+        let [booth, phones] = ["booth", "phones"].map(|id| window(id, LOCAL_OUTPUT_MODULE_ID));
+        let heard_in = |windows: &[ModuleInstance]| {
+            let routing = settled(Routing::default(), windows);
+            assert_eq!(settled(routing.clone(), windows), routing);
+            let of_microphone = routing.edges.into_iter();
+            let (on_air, to_dj): (Vec<_>, Vec<_>) = of_microphone
+                .filter(|edge| edge.from.node == port("mic").node)
+                .partition(|edge| edge.from.port == OUT);
+            assert_eq!(on_air, [auto("mic", "host:master")]);
+            let to_dj = to_dj.into_iter();
+            to_dj
+                .map(|edge| {
+                    assert_eq!(edge.from, port("mic#monitor"));
+                    edge.to.node.to_string()
+                })
+                .collect::<Vec<_>>()
+        };
 
-        let routing = settled(Routing::default(), &windows);
-
+        let both = |microphone| [booth.clone(), microphone, phones.clone()];
+        assert_eq!(heard_in(&both(nobody_picked.clone())), ["booth"]);
+        assert_eq!(heard_in(&both(picks("phones"))), ["phones"]);
+        assert_eq!(heard_in(&both(picks("booth"))), ["booth"]);
+        // The first one is gone. Nobody picked it, so the next one is the first now.
         assert_eq!(
-            routing.edges,
-            [
-                auto("mic", "host:master"),
-                auto("mic#monitor", "host:monitor"),
-                auto("host:monitor", "phones"),
-            ]
+            heard_in(&[nobody_picked.clone(), phones.clone()]),
+            ["phones"]
         );
-        assert_eq!(settled(routing.clone(), &windows), routing);
+        // It may be a loudspeaker that is left, next to an open microphone.
+        assert_eq!(heard_in(&[picks("phones"), booth.clone()]), [""; 0]);
+        assert_eq!(heard_in(&[nobody_picked]), [""; 0]);
     }
 
     #[test]
@@ -1040,12 +1071,7 @@ mod tests {
 
         assert_eq!(
             routing.edges,
-            [
-                manual("off", "host:monitor"),
-                auto("mic", "host:master"),
-                auto("mic#monitor", "host:monitor"),
-                auto("off#monitor", "host:monitor"),
-            ]
+            [manual("off", "host:monitor"), auto("mic", "host:master"),]
         );
     }
 

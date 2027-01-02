@@ -1,0 +1,78 @@
+package streamline:microphone@1.0.0;
+
+/// Puts what someone says on air. Every Microphone window is an instance, with the id of the window.
+/// What its commands and its state mean is in `docs/plugins/interfaces.md`.
+///
+/// The device records for as long as the window is there, also off air. So the first syllable after
+/// `ptt-down` is on air too.
+interface commands {
+	use streamline:host/types@1.0.0.{call-error};
+
+	/// Puts the microphone on air until `ptt-up`, like the talk button while it is held. A lock ends
+	/// with this: the next `ptt-up` takes the microphone off air.
+	///
+	/// Fails with `noDevice` when no device records: it is gone, or the system keeps the microphone from
+	/// the app.
+	ptt-down: func() -> result<_, call-error>;
+	/// Takes the microphone off air, unless it is locked.
+	ptt-up: func() -> result<_, call-error>;
+	/// With `true` the microphone stays on air without anyone who holds a button. With `false` a lock
+	/// ends, and the microphone goes off air. Fails like `ptt-down`.
+	lock: func(locked: bool) -> result<_, call-error>;
+}
+
+/// The same functions, with the instance to call as their first parameter.
+interface client {
+	use streamline:host/types@1.0.0.{call-error};
+
+	ptt-down: func(instance: string) -> result<_, call-error>;
+	ptt-up: func(instance: string) -> result<_, call-error>;
+	lock: func(instance: string, locked: bool) -> result<_, call-error>;
+}
+
+/// Every field is there from the start.
+interface state {
+	record input-device {
+		/// Nothing when the microphone uses the default device and there is none.
+		id: option<string>,
+		/// Nothing until the app has seen the device once.
+		name: option<string>,
+	}
+
+	/// The channels of the device that are heard on the left and on the right. They count from 0. One
+	/// channel on both sides has the same number twice.
+	record channel-pick {
+		left: u32,
+		right: u32,
+	}
+
+	/// Of the left and the right channel, linear. 1 is 0 dBFS.
+	record level {
+		peak: tuple<f64, f64>,
+		rms: tuple<f64, f64>,
+	}
+
+	record fields {
+		/// The microphone is on air: its button is held, or it is locked. It goes off air by itself when
+		/// its device is gone for a second, and never comes back on air by itself.
+		is-live: bool,
+		/// It stays on air without anyone who holds a button.
+		is-locked: bool,
+		/// `opening`, `open`, `missing`, or `denied` when the system keeps the microphone from the app.
+		/// More can come. It only records while this is `open`.
+		status: string,
+		/// The device that is open, or the one that is missing.
+		input-device: input-device,
+		channel: channel-pick,
+		/// How many channels the device has. Nothing while none is open.
+		channel-count: option<u32>,
+		/// The buffer of the device. Nothing while none is open, or when the device doesn't tell.
+		buffer-frames: option<u32>,
+	}
+
+	/// They come at most 30 times a second, and only the latest value counts.
+	record live-fields {
+		/// Live. After the gain of the microphone, whether it is on air or not.
+		level: level,
+	}
+}

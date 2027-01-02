@@ -744,6 +744,21 @@ describe('WindowManager', () => {
 		});
 	});
 
+	it('has a red title bar on a window in which someone is live, also while it is minimized', async () => {
+		activeLayout(instance('a'), instance('b', { x: 500, zIndex: 2, minimized: true }));
+		const titleBar = (moduleWindow: HTMLElement) =>
+			moduleWindow.querySelector('[data-drag-handle]')!.parentElement;
+		const { rerender } = render(WindowManager, { isLive: () => false });
+		const open = await windowTitled('Window a');
+		const minimized = await windowTitled('Window b');
+		expect(titleBar(open)).not.toHaveClass('bg-danger-700');
+
+		await rerender({ isLive: () => true });
+
+		expect(titleBar(open)).toHaveClass('bg-danger-700');
+		expect(titleBar(minimized)).toHaveClass('bg-danger-700');
+	});
+
 	describe('renaming a window', () => {
 		const titleOf = (moduleWindow: HTMLElement) =>
 			moduleWindow.querySelector<HTMLElement>('button[data-drag-handle]')!;

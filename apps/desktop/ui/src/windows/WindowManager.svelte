@@ -44,6 +44,7 @@
 		titleOf = windowTitle,
 		isTitleKnown = () => true,
 		closingNote,
+		isLive = () => false,
 		isShown = () => true,
 		isReady = () => true,
 		modules = [],
@@ -60,12 +61,14 @@
 		windowSettings?: (moduleWindow: ModuleInstance) => WindowSetting[] | undefined;
 		/** Of the page that the module has in its settings dialog, when it has one. */
 		settingsPageHeight?: (moduleWindow: ModuleInstance) => number | undefined;
-		settingsPage?: Snippet<[ModuleInstance, PageSettings]>;
+		settingsPage?: Snippet<[ModuleInstance, PageSettings, WindowSaves]>;
 		titleOf?: (moduleWindow: ModuleInstance) => string;
 		/** Whether `titleOf` gives the whole title. Until it does, the title bar waits with it for a moment. */
 		isTitleKnown?: (moduleWindow: ModuleInstance) => boolean;
 		/** What the question before closing a window adds. The second value: no other window has its module. */
 		closingNote?: (moduleWindow: ModuleInstance, isLast: boolean) => ClosingNote | undefined;
+		/** Whether someone talks on air in a window. Its title bar is red then, also while it is minimized. */
+		isLive?: (moduleWindow: ModuleInstance) => boolean;
 		/** Whether a window is on screen. One that comes back has its place and size again. */
 		isShown?: (moduleWindow: ModuleInstance) => boolean;
 		/** Whether a window can show all of its module. Those of another layout wait for it a moment. */
@@ -188,8 +191,13 @@
 		focusedId = await model.open(moduleId, size);
 	}
 
+	/** In the order of the layout. */
+	export function windowsOf(moduleId: string) {
+		return model.windows.filter((moduleWindow) => moduleWindow.moduleId === moduleId);
+	}
+
 	export function hasWindowOf(moduleId: string) {
-		return model.windows.some((moduleWindow) => moduleWindow.moduleId === moduleId);
+		return windowsOf(moduleId).length > 0;
 	}
 
 	/** The plugin is gone. Its windows stay, and their settings don't open by themselves when it is back. */
@@ -393,7 +401,12 @@
 				windowId={moduleWindow.id}
 				inFocus={moduleWindow.id === focusedId}
 			>
-				<div class="flex h-8 shrink-0 items-center bg-primary-800">
+				<div
+					class={[
+						'flex h-8 shrink-0 items-center',
+						isLive(moduleWindow) ? 'bg-danger-700' : 'bg-primary-800'
+					]}
+				>
 					<WindowTitle
 						{title}
 						isKnown={knownTitle !== undefined}
@@ -464,7 +477,7 @@
 				{#if declared && settingsOpenIn.has(moduleWindow.id)}
 					{@const pageHeight = settingsPageHeight?.(moduleWindow)}
 					{#snippet pageContent(settings: PageSettings)}
-						{@render settingsPage?.(moduleWindow, settings)}
+						{@render settingsPage?.(moduleWindow, settings, savesOf(moduleWindow))}
 					{/snippet}
 					<WindowSettings
 						windowTitle={title}

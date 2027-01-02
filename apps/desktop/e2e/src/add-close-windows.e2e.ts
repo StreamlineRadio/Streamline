@@ -20,7 +20,7 @@ const DECK = 'streamline.deck';
 const ENCODERS = 'streamline.encoders';
 const LIBRARY = 'streamline.library';
 const LOCAL_OUTPUT = 'streamline.local-output';
-const MODULES = ['Deck', 'Encoders', 'Library', 'Local Output'];
+const MODULES = ['Deck', 'Encoders', 'Library', 'Local Output', 'Microphone'];
 
 const WORKSPACE = 'main > div';
 const MODULES_TITLE = '[data-testid="menu-modules"]';
@@ -508,7 +508,9 @@ describe('adding and closing module windows in the app', () => {
 		await waitUntil('the menu', () => hasFocus('[role="menu"] button'));
 		await app.ui.press(KEYS.enter);
 		await waitUntil('the submenu', () => hasFocus(`${SUBMENU} button`));
+		// Only Microphone comes after Local Output.
 		await app.ui.press(KEYS.end);
+		await app.ui.press(KEYS.up);
 		await app.ui.press(KEYS.enter);
 
 		const added = await windowThatComes(before);

@@ -1,12 +1,13 @@
 //! The format has to fit the modules there are. These manifests are written for this test: the
 //! packages of the built-in modules bring their own once they load as plugins.
 
-use streamline_plugin_api::{Access, Manifest, SettingKind};
+use streamline_plugin_api::{Access, Connect, Manifest, SettingKind, Target, interfaces};
 
 const DECK: &str = include_str!("built_in_modules/streamline.deck.toml");
 const LIBRARY: &str = include_str!("built_in_modules/streamline.library.toml");
 const ENCODERS: &str = include_str!("built_in_modules/streamline.encoders.toml");
 const LOCAL_OUTPUT: &str = include_str!("built_in_modules/streamline.local-output.toml");
+const MICROPHONE: &str = include_str!("built_in_modules/streamline.microphone.toml");
 
 fn read(text: &str) -> Manifest {
     Manifest::parse(text).unwrap_or_else(|err| panic!("{err}\n{text}"))
@@ -19,6 +20,7 @@ fn every_built_in_module_has_a_reserved_id_and_a_window() {
         (LIBRARY, "streamline.library", true),
         (ENCODERS, "streamline.encoders", true),
         (LOCAL_OUTPUT, "streamline.local-output", false),
+        (MICROPHONE, "streamline.microphone", false),
     ] {
         let manifest = read(text);
 
@@ -84,4 +86,32 @@ fn the_encoders_read_what_plays() {
     );
     assert_eq!(now_playing.access, Access::Read);
     assert!(encoders.settings.is_empty());
+}
+
+/// What its DJ hears has sound before the button is down. So it says itself where that goes, or it would
+/// be in every Local Output.
+#[test]
+fn a_microphone_goes_on_air_and_its_dj_hears_it_in_one_local_output_or_nowhere() {
+    let microphone = read(MICROPHONE);
+
+    let implemented = microphone.implements.iter().map(ToString::to_string);
+    assert_eq!(implemented.collect::<Vec<_>>(), [interfaces::MICROPHONE]);
+    let ports = microphone.ports.iter();
+    let ports: Vec<_> = ports
+        .map(|port| (port.name.as_str(), port.connect.clone().unwrap()))
+        .collect();
+    let target = |text: &str| text.parse::<Target>().unwrap();
+    assert_eq!(
+        ports,
+        [
+            ("out", Connect::All(vec![target("host:master")])),
+            (
+                "monitor",
+                Connect::FirstOf {
+                    first_of: vec![target("streamline.local-output")],
+                    otherwise: vec![Target::Nothing],
+                }
+            ),
+        ]
+    );
 }

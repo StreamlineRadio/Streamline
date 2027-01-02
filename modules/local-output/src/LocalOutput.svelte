@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { SteadyList } from '@streamline/components/internal';
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
 	import {
@@ -43,20 +44,14 @@
 		tooManyDevices: m.local_output_pick_too_many
 	};
 
-	/**
-	 * What the list shows while its popup may be open. WebKit leaves an open popup as it was and
-	 * picks by place, so in a list that changed under it a click would pick another device.
-	 */
-	let held = $state.raw<Pick<Props, 'output' | 'devices'> | null>(null);
-	let popupTookFocus = false;
-	let selectElement: HTMLSelectElement;
-	const list = $derived(held ?? { output, devices });
+	const list = new SteadyList(() => ({ output, devices }));
+	const shown = $derived(list.shown);
 
-	const isListed = $derived(list.devices.some((device) => device.id === list.output?.deviceId));
+	const isListed = $derived(shown.devices.some((device) => device.id === shown.output?.deviceId));
 	/** A missing device gets an entry of its own, so picking it again once it is back is a change. */
 	const selected = $derived(
-		list.output?.status === 'open' && list.output.deviceId !== null
-			? list.output.deviceId
+		shown.output?.status === 'open' && shown.output.deviceId !== null
+			? shown.output.deviceId
 			: NO_DEVICE
 	);
 	const statusTexts: Record<OutputStatus, () => string> = {
@@ -87,72 +82,36 @@
 				})
 	);
 
-	function hold() {
-		held = { output, devices };
-		popupTookFocus = false;
-	}
-
-	function release() {
-		held = null;
-	}
-
-	/** After a key or when the focus goes. The popup has the focus while it is open. */
-	function releaseWithoutPopup() {
-		if (document.hasFocus()) release();
-	}
-
-	/**
-	 * Chromium leaves the focus where it is, and says nothing of a click that closes the popup. The
-	 * page hears of the mouse again after that.
-	 */
-	function releaseClosed() {
-		if (held && CSS.supports('selector(:open)') && !selectElement.matches(':open')) release();
-	}
-
 	function pick(select: HTMLSelectElement) {
 		onpick(select.value).catch(() => {
 			select.value = selected;
 		});
-		release();
+		list.release();
 	}
 </script>
-
-<svelte:window
-	onblur={() => (popupTookFocus = true)}
-	onfocus={() => {
-		if (popupTookFocus) release();
-	}}
-	onpointermove={releaseClosed}
-/>
 
 <div class="flex h-full flex-col gap-2 overflow-y-auto p-3" data-local-output>
 	<label class="flex flex-col gap-1">
 		<span class="form-field-label">{m.local_output_device()}</span>
 		<select
-			bind:this={selectElement}
 			class="form-input truncate pr-7"
 			value={selected}
-			disabled={!list.output || (list.devices.length === 0 && list.output.status !== 'open')}
-			onmousedown={(event) => {
-				if (event.button === 0) hold();
-			}}
-			onkeydown={hold}
-			onkeyup={releaseWithoutPopup}
-			onblur={releaseWithoutPopup}
+			disabled={!shown.output || (shown.devices.length === 0 && shown.output.status !== 'open')}
 			onchange={(event) => pick(event.currentTarget)}
+			{@attach list.watch}
 		>
-			{#if list.output?.status === 'missing'}
+			{#if shown.output?.status === 'missing'}
 				<option value={NO_DEVICE} disabled>
-					{m.local_output_device_missing({ device: deviceLabel(list.output) })}
+					{m.local_output_device_missing({ device: deviceLabel(shown.output) })}
 				</option>
-			{:else if list.output?.status === 'open' && !isListed}
-				<option value={list.output.deviceId}>{deviceLabel(list.output)}</option>
-			{:else if list.output?.status !== 'open'}
+			{:else if shown.output?.status === 'open' && !isListed}
+				<option value={shown.output.deviceId}>{deviceLabel(shown.output)}</option>
+			{:else if shown.output?.status !== 'open'}
 				<option value={NO_DEVICE} disabled>
-					{list.output || !hasEngine ? m.local_output_device_none() : '\u00a0'}
+					{shown.output || !hasEngine ? m.local_output_device_none() : '\u00a0'}
 				</option>
 			{/if}
-			{#each list.devices as device (device.id)}
+			{#each shown.devices as device (device.id)}
 				<option value={device.id}>
 					{device.isDefault ? m.local_output_device_default({ device: device.name }) : device.name}
 				</option>

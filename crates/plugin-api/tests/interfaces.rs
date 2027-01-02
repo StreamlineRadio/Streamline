@@ -10,6 +10,7 @@ const LIBRARY_WIT: &str = include_str!("../wit/interfaces/library.wit");
 /// Of the example that authors copy.
 const HELLO_WIT: &str = include_str!("../../../sdk/examples/hello-module/interfaces/hello.wit");
 const MASTER_WIT: &str = include_str!("../wit/interfaces/master.wit");
+const MICROPHONE_WIT: &str = include_str!("../wit/interfaces/microphone.wit");
 const NOW_PLAYING_SOURCE_WIT: &str = include_str!("../wit/interfaces/now-playing-source.wit");
 
 fn interface<'a>(wit: &'a str, name: &str) -> &'a str {
@@ -116,7 +117,7 @@ fn only_the_library_has_commands_that_read_is_enough_for() {
 
 #[test]
 fn a_client_calls_the_same_commands_on_an_instance() {
-    for wit in [DECK_WIT, LIBRARY_WIT, HELLO_WIT] {
+    for wit in [DECK_WIT, LIBRARY_WIT, MICROPHONE_WIT, HELLO_WIT] {
         let client: BTreeMap<_, _> = functions(wit, "client")
             .into_iter()
             .map(|(name, types)| {
@@ -188,6 +189,17 @@ fn the_library_has_these_commands_with_these_types() {
     ];
 
     assert_commands(LIBRARY_WIT, &interfaces::library(), commands);
+}
+
+#[test]
+fn a_microphone_has_these_commands_with_these_types() {
+    let commands = [
+        ("ptt-down", "() -> result<_, call-error>;"),
+        ("ptt-up", "() -> result<_, call-error>;"),
+        ("lock", "(locked: bool) -> result<_, call-error>;"),
+    ];
+
+    assert_commands(MICROPHONE_WIT, &interfaces::microphone(), commands);
 }
 
 /// A new field goes at the end and is an `option`, and `song-ref` can get new cases. The rest stays
@@ -366,6 +378,29 @@ fn the_state_and_the_events_have_these_types() {
     ]);
     assert_eq!(types(LIBRARY_WIT, "state"), library);
 
+    let microphone = BTreeMap::from([
+        level.clone(),
+        (
+            "record input-device",
+            vec!["id: option<string>,", "name: option<string>,"],
+        ),
+        ("record channel-pick", vec!["left: u32,", "right: u32,"]),
+        (
+            "record fields",
+            vec![
+                "is-live: bool,",
+                "is-locked: bool,",
+                "status: string,",
+                "input-device: input-device,",
+                "channel: channel-pick,",
+                "channel-count: option<u32>,",
+                "buffer-frames: option<u32>,",
+            ],
+        ),
+        ("record live-fields", vec!["level: level,"]),
+    ]);
+    assert_eq!(types(MICROPHONE_WIT, "state"), microphone);
+
     let master = BTreeMap::from([level, ("record live-fields", vec!["level: level,"])]);
     assert_eq!(types(MASTER_WIT, "state"), master);
 
@@ -443,6 +478,26 @@ fn a_deck_shows_this_state() {
 }
 
 #[test]
+fn a_microphone_shows_this_state() {
+    let microphone = interfaces::microphone();
+
+    assert_fields(
+        &microphone,
+        false,
+        &[
+            ("isLive", FieldType::Bool),
+            ("isLocked", FieldType::Bool),
+            ("status", FieldType::String),
+            ("inputDevice", FieldType::Json),
+            ("channel", FieldType::Json),
+            ("channelCount", FieldType::Number),
+            ("bufferFrames", FieldType::Number),
+        ],
+    );
+    assert_fields(&microphone, true, &[("level", FieldType::Json)]);
+}
+
+#[test]
 fn a_now_playing_source_only_shows_state() {
     let source = interfaces::now_playing_source();
 
@@ -478,7 +533,8 @@ fn the_app_has_these_under_the_names_in_a_manifest() {
             interfaces::DECK,
             interfaces::NOW_PLAYING_SOURCE,
             interfaces::LIBRARY,
-            interfaces::MASTER
+            interfaces::MASTER,
+            interfaces::MICROPHONE
         ]
     );
     assert_eq!(
@@ -487,10 +543,15 @@ fn the_app_has_these_under_the_names_in_a_manifest() {
             "streamline:deck@1",
             "streamline:now-playing-source@1",
             "streamline:library@1",
-            "streamline:master@1"
+            "streamline:master@1",
+            "streamline:microphone@1"
         ]
     );
     let package = |wit: &'static str| wit.lines().next().unwrap();
     assert_eq!(package(DECK_WIT), "package streamline:deck@1.0.0;");
     assert_eq!(package(LIBRARY_WIT), "package streamline:library@1.0.0;");
+    assert_eq!(
+        package(MICROPHONE_WIT),
+        "package streamline:microphone@1.0.0;"
+    );
 }

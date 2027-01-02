@@ -136,7 +136,8 @@ export const commands = {
 	/**
 	 * Changes one module window, such as its position, size or settings, which the module in it hears of.
 	 * The database follows once nothing has changed for half a second. It can be a window of the layout
-	 * that was active before too: the page still shows those while a switch is under way.
+	 * that was active before too: the page still shows those while a switch is under way. The Local Output
+	 * in which a DJ hears his microphone is such a setting, and the engine follows that one too.
 	 */
 	layoutUpdateInstance: (instanceId: string, patch: InstancePatch_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<void>("layout_update_instance", { instanceId, patch }, options),
 	/** The layout as JSON text, to write to a file. */
@@ -154,6 +155,12 @@ export const commands = {
 	 * module, in every layout.
 	 */
 	windowDefaultsMerge: (moduleId: string, changesJson: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("window_defaults_merge", { moduleId, changesJson }, options),
+	/** The talk button goes down: the microphone is on air until it goes up, and no longer locked. */
+	microphonePttDown: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("microphone_ptt_down", { windowId }, options),
+	/** The talk button goes up. A microphone that is locked stays on air. */
+	microphonePttUp: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("microphone_ptt_up", { windowId }, options),
+	/** Keeps the microphone on air without a button that is held, or takes one that is locked off air. */
+	microphoneLock: (windowId: string, locked: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("microphone_lock", { windowId, locked }, options),
 	/**
 	 * Plays a Local Output window on the device with this id, from the devices in the store. The next
 	 * start opens it again. When it doesn't open, the window plays on where it did.
@@ -342,11 +349,14 @@ export const commands = {
 	moduleDragInput: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<DragInput_Serialize>("module_drag_input", { windowId }, options),
 	/**
 	 * Turns a module on or off. Its windows go away and come back in their place. Returns false when
-	 * the module stays on, because the user said no: turning off a Deck that plays or Encoders that
-	 * are on air asks first.
+	 * the module stays on, because the user said no: turning off a Deck that plays, Encoders that are
+	 * on air, a Local Output with a window and an open device or a Microphone that is on air asks first.
 	 */
 	moduleSetEnabled: (moduleId: string, enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("module_set_enabled", { moduleId, enabled }, options),
-	/** Hides the windows of a module, which runs on, or shows them in their place again. */
+	/**
+	 * Hides the windows of a module, which runs on, or shows them in their place again. A microphone that
+	 * is on air goes off when its window hides.
+	 */
 	moduleSetHidden: (moduleId: string, hidden: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_set_hidden", { moduleId, hidden }, options),
 	/**
 	 * Starts the module in this window again after it stopped. `window_id` can also be the id of a
@@ -1532,6 +1542,8 @@ export type OpenDialog = {
 	id: number,
 	titleKey: string,
 	messageKey: string,
+	/**  The values the message takes. */
+	params: { [key in string]: unknown },
 	buttons: DialogButton[],
 	cancelChoice: string,
 	/**  The message is in red. */
@@ -1958,6 +1970,13 @@ export type StreamServer = {
 
 /**  Why a module couldn't be turned on or off, hidden or shown. Nothing changed then. */
 export type SwitchError = { kind: "unknownModule" } | { kind: "db"; message: string };
+
+/**  Why a microphone doesn't go on air. */
+export type TalkError = 
+/**  The layout has no such window, or the module is off. */
+{ kind: "noMicrophone" } | 
+/**  No device records: it is gone, or the system keeps the microphone from the app. */
+{ kind: "noDevice" };
 
 /**  What a connection goes into. */
 export type TargetKind = 

@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use streamline_plugin_api::interfaces;
 use streamline_sdk::state::{self, Followed, Message, Source};
-use streamline_sdk::{deck, library, master, now_playing_source};
+use streamline_sdk::{deck, library, master, microphone, now_playing_source};
 
 fn source(interface: &str) -> Source {
     Source {
@@ -46,6 +46,7 @@ fn the_interfaces_and_their_instances_have_the_names_of_the_app() {
         now_playing_source::INTERFACE,
         library::INTERFACE,
         master::INTERFACE,
+        microphone::INTERFACE,
     ];
     let of_the_app = interfaces::all().map(|(name, _)| name.to_string());
     assert_eq!(of_the_sdk, of_the_app.each_ref().map(String::as_str));

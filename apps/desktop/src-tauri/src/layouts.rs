@@ -179,7 +179,8 @@ pub async fn layout_remove_instance<R: Runtime>(
 
 /// Changes one module window, such as its position, size or settings, which the module in it hears of.
 /// The database follows once nothing has changed for half a second. It can be a window of the layout
-/// that was active before too: the page still shows those while a switch is under way.
+/// that was active before too: the page still shows those while a switch is under way. The Local Output
+/// in which a DJ hears his microphone is such a setting, and the engine follows that one too.
 #[tauri::command]
 pub async fn layout_update_instance<R: Runtime>(
     webview: Webview<R>,
@@ -188,10 +189,15 @@ pub async fn layout_update_instance<R: Runtime>(
 ) {
     let layouts = webview.state::<Layouts>();
     let has_other_settings = patch.settings_json.is_some();
-    layouts.update_instance(&instance_id, patch);
+    let has_other_connections = layouts.update_instance(&instance_id, patch);
+    let switches = webview.state::<Arc<ModuleSwitches>>();
     if has_other_settings {
         module_switches::follow_layout(&webview.state::<Arc<ModuleLifecycle>>(), &layouts);
-        webview.state::<Arc<ModuleSwitches>>().follow_microphones();
+        switches.follow_microphones();
+    }
+    if has_other_connections {
+        let switches = Arc::clone(&switches);
+        blocking(move || switches.follow_decks()).await;
     }
 }
 

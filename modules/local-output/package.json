@@ -30,6 +30,9 @@
 	"peerDependencies": {
 		"svelte": "^5.60.2"
 	},
+	"dependencies": {
+		"@streamline/components": "workspace:*"
+	},
 	"devDependencies": {
 		"@inlang/paraglide-js": "3.5.0",
 		"@inlang/plugin-message-format": "^4.6.4",

@@ -7,6 +7,7 @@ export interface AppInterfaces {
 	'streamline:now-playing-source@1': { state: NowPlayingSourceState; commands: object; events: object };
 	'streamline:library@1': { state: LibraryState; commands: LibraryCommands; events: LibraryEvents };
 	'streamline:master@1': { state: MasterState; commands: object; events: object };
+	'streamline:microphone@1': { state: MicrophoneState; commands: MicrophoneCommands; events: object };
 }
 
 /**
@@ -463,8 +464,81 @@ export interface MasterLevel {
 	rms: [number, number];
 }
 
+/**
+ * Puts what someone says on air. Every Microphone window is an instance, with the id of the window.
+ * What its commands and its state mean is in `docs/plugins/interfaces.md`.
+ *
+ * The device records for as long as the window is there, also off air. So the first syllable after
+ * `pttDown` is on air too.
+ */
+export interface MicrophoneCommands {
+	/**
+	 * Puts the microphone on air until `pttUp`, like the talk button while it is held. A lock ends
+	 * with this: the next `pttUp` takes the microphone off air.
+	 *
+	 * Fails with `noDevice` when no device records: it is gone, or the system keeps the microphone from
+	 * the app.
+	 */
+	pttDown(): null;
+	/** Takes the microphone off air, unless it is locked. */
+	pttUp(): null;
+	/**
+	 * With `true` the microphone stays on air without anyone who holds a button. With `false` a lock
+	 * ends, and the microphone goes off air. Fails like `pttDown`.
+	 */
+	lock(payload: { locked: boolean }): null;
+}
+
+/** Every field is there from the start. */
+export interface MicrophoneState {
+	/**
+	 * The microphone is on air: its button is held, or it is locked. It goes off air by itself when
+	 * its device is gone for a second, and never comes back on air by itself.
+	 */
+	isLive: boolean;
+	/** It stays on air without anyone who holds a button. */
+	isLocked: boolean;
+	/**
+	 * `opening`, `open`, `missing`, or `denied` when the system keeps the microphone from the app.
+	 * More can come. It only records while this is `open`.
+	 */
+	status: string;
+	/** The device that is open, or the one that is missing. */
+	inputDevice: MicrophoneInputDevice;
+	channel: MicrophoneChannelPick;
+	/** How many channels the device has. Nothing while none is open. */
+	channelCount: number | null;
+	/** The buffer of the device. Nothing while none is open, or when the device doesn't tell. */
+	bufferFrames: number | null;
+	/** Live. After the gain of the microphone, whether it is on air or not. */
+	level: MicrophoneLevel;
+}
+
+export interface MicrophoneInputDevice {
+	/** Nothing when the microphone uses the default device and there is none. */
+	id: string | null;
+	/** Nothing until the app has seen the device once. */
+	name: string | null;
+}
+
+/**
+ * The channels of the device that are heard on the left and on the right. They count from 0. One
+ * channel on both sides has the same number twice.
+ */
+export interface MicrophoneChannelPick {
+	left: number;
+	right: number;
+}
+
+/** Of the left and the right channel, linear. 1 is 0 dBFS. */
+export interface MicrophoneLevel {
+	peak: [number, number];
+	rms: [number, number];
+}
+
 /** The fields that Streamline sends in `live` messages, by the name of the interface. */
 export const LIVE_FIELDS: Record<string, readonly string[]> = {
 	'streamline:deck@1': ['position', 'level'],
-	'streamline:master@1': ['level']
+	'streamline:master@1': ['level'],
+	'streamline:microphone@1': ['level']
 };

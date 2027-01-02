@@ -46,6 +46,7 @@
 		"@streamline/module-encoders": "workspace:*",
 		"@streamline/module-deck": "workspace:*",
 		"@streamline/module-local-output": "workspace:*",
+		"@streamline/module-microphone": "workspace:*",
 		"@streamline/module-library": "workspace:*",
 		"@tauri-apps/api": "^2.13.0",
 		"interactjs": "^1.10.29"

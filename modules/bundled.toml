@@ -6,4 +6,5 @@ modules = [
     "streamline.encoders",
     "streamline.library",
     "streamline.local-output",
+    "streamline.microphone",
 ]

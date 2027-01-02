@@ -227,6 +227,7 @@ mod tests {
                 "id": 0,
                 "titleKey": "quit_on_air_title",
                 "messageKey": "quit_on_air_message",
+                "params": {},
                 "buttons": [
                     {"choice": "quit", "labelKey": "quit_on_air_quit", "isDanger": false},
                     {"choice": "cancel", "labelKey": "quit_on_air_cancel", "isDanger": false}

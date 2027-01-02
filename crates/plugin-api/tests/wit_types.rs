@@ -22,7 +22,7 @@ const RUST_PATH: &str = concat!(
     "/../../sdk/rust/src/interfaces.rs"
 );
 
-const WIT_FILES: [(&str, &str); 4] = [
+const WIT_FILES: [(&str, &str); 5] = [
     (interfaces::DECK, include_str!("../wit/interfaces/deck.wit")),
     (
         interfaces::NOW_PLAYING_SOURCE,
@@ -35,6 +35,10 @@ const WIT_FILES: [(&str, &str); 4] = [
     (
         interfaces::MASTER,
         include_str!("../wit/interfaces/master.wit"),
+    ),
+    (
+        interfaces::MICROPHONE,
+        include_str!("../wit/interfaces/microphone.wit"),
     ),
 ];
 
@@ -53,7 +57,7 @@ impl Described {
         Described { name, wit, package }
     }
 
-    fn all() -> [Described; 4] {
+    fn all() -> [Described; 5] {
         WIT_FILES.map(|(name, text)| Described::new(name, text))
     }
 

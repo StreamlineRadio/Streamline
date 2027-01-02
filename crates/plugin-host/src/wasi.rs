@@ -279,6 +279,8 @@ impl Wasi {
         shared.instance(&module, Arc::new(Mutex::new(log)))
     }
 
+    /// Only the tests with a file that closes slowly need it.
+    #[cfg(target_os = "linux")]
     pub(crate) fn work_of_a_test(&self) -> Self {
         let log = self.log().for_background_work();
         self.for_background_work(Arc::new(Mutex::new(log)))

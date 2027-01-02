@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::clock::{ClockState, EngineClock, TimerClock};
+use crate::clock::{ClockChoice, ClockState, EngineClock, EnginePace, TimerClock};
 use crate::engine::Clock;
 
 /// Set to `null` or `device` to pick the backend. Debug builds only: release builds ignore it.
@@ -59,21 +59,42 @@ impl Backend {
     pub fn clock(self, state: Arc<ClockState>) -> BackendClock {
         match self {
             Self::Device => BackendClock::Device(EngineClock::new(state)),
-            Self::Null => BackendClock::Null(TimerClock::new()),
+            Self::Null => {
+                state.set_chosen(true);
+                BackendClock::Null(TimerClock::new(), state)
+            }
         }
     }
 }
 
 pub enum BackendClock {
     Device(EngineClock),
-    Null(TimerClock),
+    /// With the state that it leaves alone.
+    Null(TimerClock, Arc<ClockState>),
+}
+
+impl BackendClock {
+    /// The control side: which device is the clock. On the null backend it changes nothing.
+    pub fn choice(&self) -> ClockChoice {
+        match self {
+            Self::Device(clock) => clock.choice(),
+            Self::Null(_, state) => ClockChoice::new(Arc::default(), Arc::clone(state)),
+        }
+    }
 }
 
 impl Clock for BackendClock {
     fn wait(&mut self) -> u32 {
         match self {
             Self::Device(clock) => clock.wait(),
-            Self::Null(clock) => clock.wait(),
+            Self::Null(clock, _) => clock.wait(),
+        }
+    }
+
+    fn pace(&self) -> Arc<EnginePace> {
+        match self {
+            Self::Device(clock) => clock.pace(),
+            Self::Null(..) => Arc::default(),
         }
     }
 }
@@ -135,7 +156,7 @@ mod tests {
 
         assert!(matches!(
             Backend::Null.clock(state.clone()),
-            BackendClock::Null(_)
+            BackendClock::Null(..)
         ));
         assert!(matches!(
             Backend::Device.clock(state),

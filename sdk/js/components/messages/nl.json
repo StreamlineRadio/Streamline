@@ -50,8 +50,18 @@
 			"declarations": ["input count", "local countPlural = count: plural"],
 			"selectors": ["countPlural"],
 			"match": {
-				"countPlural=one": "{count} uitvoer-underrun",
-				"countPlural=*": "{count} uitvoer-underruns"
+				"countPlural=one": "{count} underrun van een audioapparaat",
+				"countPlural=*": "{count} underruns van audioapparaten"
+			}
+		}
+	],
+	"status_bar_problem_device_overruns": [
+		{
+			"declarations": ["input count", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{count} overrun van een audioapparaat",
+				"countPlural=*": "{count} overruns van audioapparaten"
 			}
 		}
 	],

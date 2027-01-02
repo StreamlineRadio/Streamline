@@ -1,5 +1,5 @@
-//! The Local Output (OUT-01): the device the engine's out plays on, which in Inc 1 is also the
-//! engine's clock. Its state is the `local-output` instance of `streamline:local-output@1`, which
+//! The Local Output (OUT-01): the device the engine's out plays on, which is also the engine's clock
+//! unless the user picked another one (see `clock`). Its state is the `local-output` instance of `streamline:local-output@1`, which
 //! every Local Output window shows: Inc 1 has one output. The functions here pick the device and set
 //! the volume.
 
@@ -34,7 +34,7 @@ pub const QUIT_STAGE: ShutdownStage = ShutdownStage::Modules;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
-    /// The device is open, and the engine follows it as its clock.
+    /// The device is open and plays.
     Open,
     /// The device stopped playing, or the chosen one didn't open. The engine runs on the timer.
     Missing,
@@ -459,6 +459,7 @@ pub(crate) mod tests {
     use streamline_audio::clock::EngineClock;
     use streamline_audio::engine::Clock;
     use streamline_core::lifecycle::{Lifecycle, ShutdownStage};
+    use streamline_core::settings::{SettingKey, SettingValue};
     use streamline_core::store::{StoreEntry, StoreMessage};
     use streamline_core::toasts;
     use streamline_db::Writer;
@@ -467,6 +468,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::audio::RunningEngine;
+    use crate::clock;
     use crate::test_host::{null_engine, snapshot_entry};
 
     const FRAMES: u32 = 256;
@@ -951,6 +953,19 @@ pub(crate) mod tests {
         wait_until("the new volume to be stored", || {
             app.settings.audio_output_volume().unwrap() == 0.5
         });
+    }
+
+    #[test]
+    fn the_engine_starts_on_the_stored_clock() {
+        let app = null_engine_app();
+        let not_open = SettingValue::Text("host:interface".to_owned());
+        app.settings.set(SettingKey::AudioClock, not_open).unwrap();
+
+        app.follow_output();
+
+        let offered = snapshot_entry(&app.store, clock::INSTANCE, clock::INTERFACE);
+        assert_eq!(offered["devices"][0]["id"], "host:interface");
+        assert_eq!(offered["devices"][0]["isThere"], false);
     }
 
     #[test]

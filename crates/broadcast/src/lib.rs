@@ -3,6 +3,7 @@
 //! the app wraps the services in commands, and the plugin host can offer the same ones to plugins.
 
 pub mod audio;
+pub mod clock;
 pub mod encoders;
 pub mod local_output;
 pub mod now_playing;

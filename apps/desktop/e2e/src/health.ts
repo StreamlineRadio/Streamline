@@ -6,6 +6,7 @@ const COUNTERS = [
 	'lateBlocks',
 	'lateEvents',
 	'deviceUnderruns',
+	'deviceOverruns',
 	'encoderDropoutsPcm',
 	'encoderDropoutsNet',
 	'bufferingEvents'

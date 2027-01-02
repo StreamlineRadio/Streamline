@@ -22,7 +22,8 @@ pub async fn settings_get(
 
 /// Stores the value and publishes it to the store. A value outside the key's range is refused,
 /// and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes. A new
-/// `audio.host` lists the devices of that host and reopens the output on it once it is stored.
+/// `audio.host` lists the devices of that host and reopens the output on it once it is stored, and a
+/// new `audio.clock` paces the engine at once.
 #[tauri::command]
 pub async fn settings_set(
     settings: State<'_, Arc<Settings>>,
@@ -36,15 +37,17 @@ pub async fn settings_set(
     let audio_engine = audio_engine.inner().clone();
     let device_watch = Arc::clone(&device_watch);
     let toasts = Arc::clone(&toasts);
-    blocking(move || {
-        if key != SettingKey::AudioHost {
-            return settings.set(key, value);
-        }
-        change_audio_host(&settings, value, |host| {
+    blocking(move || match key {
+        SettingKey::AudioHost => change_audio_host(&settings, value, |host| {
             // First, since the output can wait long for a device.
             device_watch.set_host(host);
             audio::change_host(audio_engine.as_deref(), &toasts, host);
-        })
+        }),
+        SettingKey::AudioClock => {
+            settings.set(key, value)?;
+            audio_engine.map_or(Ok(()), |audio_engine| audio_engine.pick_clock(&settings))
+        }
+        _ => settings.set(key, value),
     })
     .await
 }
@@ -92,6 +95,7 @@ mod tests {
     use serde_json::{Value, json};
     use streamline_audio::backend::Backend;
     use streamline_broadcast::audio::RunningEngine;
+    use streamline_broadcast::clock;
     use streamline_broadcast::test_host::null_engine;
     use streamline_core::settings::AudioHost;
     use streamline_core::store::{Store, StoreMessage};
@@ -241,6 +245,44 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_that_the_webview_picks_is_stored_and_reaches_the_engine_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(1));
+        let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
+        let audio_engine = null_engine(&store, &toasts);
+        let window = window_with(&dir, Some(Arc::clone(&audio_engine)), toasts);
+
+        let set = invoke(
+            &window,
+            "settings_set",
+            json!({"key": "audio.clock", "value": "host:interface"}),
+        );
+        let stored = invoke(&window, "settings_get", json!({"key": "audio.clock"}));
+
+        assert_eq!(set, Value::Null);
+        assert_eq!(stored, json!("host:interface"));
+        let offered = state_of(&store, clock::INTERFACE);
+        assert_eq!(offered["devices"][0]["id"], "host:interface");
+    }
+
+    #[test]
+    fn a_clock_picked_while_the_app_runs_without_an_engine_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::new(1));
+        let window = window_with(&dir, None, Arc::new(Toasts::new(Arc::clone(&store))));
+
+        let set = invoke(
+            &window,
+            "settings_set",
+            json!({"key": "audio.clock", "value": "timer"}),
+        );
+        let stored = invoke(&window, "settings_get", json!({"key": "audio.clock"}));
+
+        assert_eq!(set, Value::Null);
+        assert_eq!(stored, json!("timer"));
+    }
+
+    #[test]
     fn a_host_picked_while_the_app_runs_without_an_engine_is_stored_and_a_toast_says_when_it_applies()
      {
         let dir = tempfile::tempdir().unwrap();
@@ -263,6 +305,10 @@ mod tests {
     }
 
     fn open_toasts(store: &Store) -> Value {
+        state_of(store, toasts::INTERFACE)["open"].clone()
+    }
+
+    fn state_of(store: &Store, interface: &str) -> Value {
         let messages = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
@@ -272,8 +318,8 @@ mod tests {
         };
         entries
             .into_iter()
-            .find(|entry| entry.interface == toasts::INTERFACE)
-            .map(|entry| entry.state["open"].clone())
+            .find(|entry| entry.interface == interface)
+            .map(|entry| Value::Object(entry.state))
             .unwrap_or_default()
     }
 

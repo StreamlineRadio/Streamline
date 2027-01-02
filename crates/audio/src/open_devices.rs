@@ -2,6 +2,7 @@
 //! stream hears here that its device is gone. On PulseAudio nothing else says so: the server moves
 //! the stream to another device (SPK-02).
 
+use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
@@ -45,9 +46,26 @@ pub(crate) struct OpenDevice {
     follows_default: bool,
     clock: Arc<ClockState>,
     since: Instant,
+    /// The name to show for it, once the stream runs.
+    name: OnceLock<String>,
     /// When the stream took over the clock. Another one may run it until then.
     started: OnceLock<Instant>,
     is_lost: AtomicBool,
+}
+
+/// An open device, which can be the engine's clock.
+pub struct ClockDevice {
+    /// As `list_devices` has it, like the name.
+    pub id: String,
+    pub name: String,
+    pub is_input: bool,
+    pub clock: Arc<ClockState>,
+}
+
+/// The devices that are open now, also when they are lost, for `ClockChoice::choose`. Outputs come
+/// first, and then the one that has been open longest.
+pub fn clock_devices() -> Vec<ClockDevice> {
+    OPEN_DEVICES.clocks()
 }
 
 /// The devices the app has open.
@@ -90,6 +108,7 @@ impl OpenDevices {
             follows_default,
             clock: Arc::clone(clock),
             since: Instant::now(),
+            name: OnceLock::new(),
             started: OnceLock::new(),
             is_lost: AtomicBool::new(false),
         });
@@ -99,12 +118,50 @@ impl OpenDevices {
 
     /// The stream runs its clock from here on. Call it once the clock is attached: a device that
     /// went while its stream opened is lost now.
-    pub(crate) fn start(&self, device: &OpenDevice) {
+    pub(crate) fn start(&self, device: &OpenDevice, name: &str) {
         let _open = self.lock();
+        device.name.get_or_init(|| name.to_owned());
         device.started.get_or_init(Instant::now);
         if device.is_lost.load(Ordering::Relaxed) {
             device.clock.lose();
         }
+    }
+
+    /// The devices that run a clock, outputs first. A device that plays and records is in it once:
+    /// both sides have the same clock.
+    fn clocks(&self) -> Vec<ClockDevice> {
+        let mut open: Vec<_> = self.lock().iter().filter_map(Weak::upgrade).collect();
+        open.retain(|device| device.started.get().is_some());
+        // The clock belongs to the stream that started last.
+        open.sort_by_key(|device| Reverse(device.started.get().copied()));
+        let mut clocks: Vec<Arc<OpenDevice>> = Vec::new();
+        for device in open {
+            if !clocks
+                .iter()
+                .any(|other| Arc::ptr_eq(&other.clock, &device.clock))
+            {
+                clocks.push(device);
+            }
+        }
+        clocks.sort_by_key(|device| {
+            (
+                device.direction == Direction::Input,
+                device.started.get().copied(),
+            )
+        });
+        let mut devices: Vec<ClockDevice> = Vec::new();
+        for device in clocks {
+            let id = device.device.id.to_string();
+            if !devices.iter().any(|other| other.id == id) {
+                devices.push(ClockDevice {
+                    id,
+                    name: device.name.get().cloned().unwrap_or_default(),
+                    is_input: device.direction == Direction::Input,
+                    clock: Arc::clone(&device.clock),
+                });
+            }
+        }
+        devices
     }
 
     /// When the app opened a device of one of these hosts, the last one that is still open.
@@ -205,7 +262,7 @@ mod tests {
     fn stream(open: &OpenDevices, device: &PluggedDevice, direction: Direction) -> Stream {
         let clock = ClockState::new();
         let device = open.take(device.clone(), direction, false, &clock).unwrap();
-        open.start(&device);
+        open.start(&device, device.device.id.id());
         Stream {
             _open: device,
             clock,
@@ -232,6 +289,50 @@ mod tests {
 
         drop(first);
         assert!(take().is_ok());
+    }
+
+    #[test]
+    fn the_devices_that_run_are_the_clocks_outputs_first() {
+        let open = OpenDevices::new();
+        let microphone = stream(&open, &device("microphone"), Direction::Input);
+        let first = stream(&open, &device("first"), Direction::Output);
+        let second = stream(&open, &device("second"), Direction::Output);
+        let not_started = open.take(
+            device("opens"),
+            Direction::Output,
+            false,
+            &ClockState::new(),
+        );
+        assert!(not_started.is_ok());
+
+        let clocks = open.clocks();
+
+        let names: Vec<_> = clocks.iter().map(|clock| clock.name.as_str()).collect();
+        assert_eq!(names, ["first", "second", "microphone"]);
+        assert_eq!(clocks[0].id, device("first").id.to_string());
+        for (clock, stream) in clocks.iter().zip([first, second, microphone]) {
+            assert!(Arc::ptr_eq(&clock.clock, &stream.clock), "{}", clock.name);
+            assert_eq!(clock.is_input, clock.name == "microphone");
+        }
+        assert!(open.clocks().is_empty(), "they are closed");
+    }
+
+    #[test]
+    fn a_clock_is_of_the_stream_that_started_last_and_a_device_is_one_clock() {
+        let open = OpenDevices::new();
+        let replaced = stream(&open, &device("replaced"), Direction::Output);
+        let headset = device("headset");
+        let output = open
+            .take(headset.clone(), Direction::Output, false, &replaced.clock)
+            .unwrap();
+        open.start(&output, "headset");
+        let _input = stream(&open, &headset, Direction::Input);
+
+        let clocks = open.clocks();
+
+        assert_eq!(clocks.len(), 1);
+        assert_eq!(clocks[0].name, "headset");
+        assert!(Arc::ptr_eq(&clocks[0].clock, &replaced.clock));
     }
 
     #[test]
@@ -340,7 +441,7 @@ mod tests {
         // Its stream isn't there yet.
         open.lose_gone(&recorded(), later());
         let asked_at = Instant::now();
-        open.start(&input);
+        open.start(&input, "microphone");
 
         open.lose_gone(&recorded(), asked_at);
 
@@ -370,7 +471,7 @@ mod tests {
         open.lose_gone(&listing(&[&old]), later());
         assert!(!playing.clock.is_gone());
 
-        open.start(&next);
+        open.start(&next, "next");
         assert!(playing.clock.is_gone());
     }
 
@@ -382,7 +483,7 @@ mod tests {
         let next_stream = open
             .take(next.clone(), Direction::Output, false, &replaced.clock)
             .unwrap();
-        open.start(&next_stream);
+        open.start(&next_stream, "next");
 
         open.lose_gone(&listing(&[&next]), later());
 

@@ -6,6 +6,7 @@
 	export type HealthProblemKind =
 		| 'lateBlocks'
 		| 'deviceUnderruns'
+		| 'deviceOverruns'
 		| 'encoderDropoutsPcm'
 		| 'encoderDropoutsNet'
 		| 'bufferingEvents';
@@ -98,6 +99,7 @@
 	const problemMessages = {
 		lateBlocks: m.status_bar_problem_late_blocks,
 		deviceUnderruns: m.status_bar_problem_device_underruns,
+		deviceOverruns: m.status_bar_problem_device_overruns,
 		encoderDropoutsPcm: m.status_bar_problem_encoder_dropouts_pcm,
 		encoderDropoutsNet: m.status_bar_problem_encoder_dropouts_net,
 		bufferingEvents: m.status_bar_problem_buffering_events

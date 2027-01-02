@@ -505,7 +505,7 @@ mod tests {
         let open = OPEN_DEVICES
             .take(device, Direction::Output, false, &clock)
             .unwrap();
-        OPEN_DEVICES.start(&open);
+        OPEN_DEVICES.start(&open, "Speakers");
         // The first question may have been asked before the device opened.
         host.answers(Ok(None));
         host.answers(Ok(None));

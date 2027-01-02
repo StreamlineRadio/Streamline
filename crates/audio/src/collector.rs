@@ -69,9 +69,8 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
-    pub(crate) fn start<const QUEUES: usize>(
-        mut queues: [Consumer<Retired>; QUEUES],
-    ) -> io::Result<Self> {
+    pub(crate) fn start(queues: impl IntoIterator<Item = Consumer<Retired>>) -> io::Result<Self> {
+        let mut queues: Vec<_> = queues.into_iter().collect();
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = running.clone();
         let thread = thread::Builder::new()

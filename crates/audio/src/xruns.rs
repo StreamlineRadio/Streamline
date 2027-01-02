@@ -1,5 +1,5 @@
 //! What the real-time threads count: blocks the render thread was late for, scheduled events that
-//! didn't run on their frame, device callbacks that ran dry, the backend errors the device reports,
+//! didn't run on their frame, devices that ran dry or had too much, the backend errors they report,
 //! devices that got no real-time priority, and what breaks the real-time rules. The events that the
 //! scheduler refused are here too. Counts only go up and are never reset: whoever reads them takes
 //! the difference between two reads.
@@ -13,6 +13,7 @@ struct Counts {
     late_events: AtomicU64,
     refused_events: AtomicU64,
     device_underruns: AtomicU64,
+    device_overruns: AtomicU64,
     device_backend_errors: AtomicU64,
     device_realtime_refusals: AtomicU64,
     realtime_violations: AtomicU64,
@@ -45,9 +46,16 @@ impl XrunCounters {
     }
 
     /// From a device callback, once for each callback that had to play silence because the output
-    /// ring had no block for it, and once for each xrun the device itself reports.
+    /// ring had no block for it, and once for each xrun the device itself reports. From the render
+    /// thread, every time an input device had nothing for it.
     pub fn record_device_underrun(&self) {
         self.counts.device_underruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// From an input's callback, for each one that had no room left for what the device recorded.
+    /// From the render thread, every time it threw sound away because the input had too much of it.
+    pub(crate) fn record_device_overrun(&self) {
+        self.counts.device_overruns.fetch_add(1, Ordering::Relaxed);
     }
 
     /// From a device's error callback, once for each `BackendError` the host reports. Some hosts
@@ -96,6 +104,10 @@ impl XrunCounters {
         self.counts.device_underruns.load(Ordering::Relaxed)
     }
 
+    pub fn device_overruns(&self) -> u64 {
+        self.counts.device_overruns.load(Ordering::Relaxed)
+    }
+
     pub fn device_backend_errors(&self) -> u64 {
         self.counts.device_backend_errors.load(Ordering::Relaxed)
     }
@@ -124,6 +136,7 @@ mod tests {
 
         assert_eq!(xruns.late_blocks(), 0);
         assert_eq!(xruns.device_underruns(), 0);
+        assert_eq!(xruns.device_overruns(), 0);
         assert_eq!(xruns.device_backend_errors(), 0);
         assert_eq!(xruns.device_realtime_refusals(), 0);
         assert_eq!(xruns.realtime_violations(), 0);

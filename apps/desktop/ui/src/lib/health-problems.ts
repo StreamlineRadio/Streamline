@@ -8,6 +8,7 @@ const WINDOW_MS = 60_000;
 const KINDS: HealthProblemKind[] = [
 	'lateBlocks',
 	'deviceUnderruns',
+	'deviceOverruns',
 	'encoderDropoutsPcm',
 	'encoderDropoutsNet',
 	'bufferingEvents'

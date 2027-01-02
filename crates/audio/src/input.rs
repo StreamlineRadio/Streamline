@@ -23,8 +23,8 @@ use crate::backend::Backend;
 use crate::block_ring::Ring;
 use crate::clock::ClockState;
 use crate::device::{
-    DeviceError, OPEN_TIMEOUT, RING_FRAMES, SAMPLE_FORMATS, buffer_attempts, build_with_fallback,
-    device_name, find_by_id, open_error, report_stream_error,
+    DeviceError, OPEN_TIMEOUT, SAMPLE_FORMATS, buffer_attempts, build_with_fallback,
+    build_with_room, device_name, find_by_id, open_error, report_stream_error,
 };
 use crate::device_list::{FoundDevice, OpenHost};
 use crate::microphone;
@@ -122,6 +122,7 @@ struct InputCallback {
     clock: Arc<ClockState>,
     live: Arc<AtomicBool>,
     dropped_frames: Arc<AtomicU64>,
+    xruns: XrunCounters,
 }
 
 impl InputCallback {
@@ -134,6 +135,7 @@ impl InputCallback {
         if !self.live.load(Ordering::Acquire) || self.clock.is_gone() {
             return;
         }
+        self.clock.begin_callback();
         let mut dropped_frames = 0;
         for frame in input.chunks_exact(self.channels) {
             let dropped = self.ring.push_with(|slot| {
@@ -143,8 +145,11 @@ impl InputCallback {
             });
             dropped_frames += u64::from(dropped);
         }
-        self.dropped_frames
-            .fetch_add(dropped_frames, Ordering::Relaxed);
+        if dropped_frames > 0 {
+            self.dropped_frames
+                .fetch_add(dropped_frames, Ordering::Relaxed);
+            self.xruns.record_device_overrun();
+        }
 
         let before = self.engine_frames();
         self.recorded_frames += (input.len() / self.channels) as u64;
@@ -192,9 +197,52 @@ impl InputReader {
         frames
     }
 
+    /// Lets go of the oldest frames.
+    pub(crate) fn skip(&mut self, frames: usize) {
+        let frames = frames.min(self.queued_frames());
+        self.ring.skip_to(self.ring.read_index() + frames as u64);
+    }
+
     /// The frames that wait here.
     pub fn queued_frames(&self) -> usize {
         self.ring.queued() as usize
+    }
+}
+
+/// The callback of a device that a test runs by hand, on `clock`.
+#[cfg(test)]
+pub(crate) struct ManualInput(InputCallback);
+
+#[cfg(test)]
+impl ManualInput {
+    pub(crate) fn new(
+        clock: &Arc<ClockState>,
+        channels: usize,
+        sample_rate: u32,
+        callback_frames: usize,
+    ) -> (Self, InputReader) {
+        let ring_frames = crate::device::ring_frames(sample_rate, callback_frames);
+        let ring = Ring::new(ring_frames, channels);
+        let callback = InputCallback {
+            ring: Arc::clone(&ring),
+            channels,
+            sample_rate: sample_rate.into(),
+            recorded_frames: 0,
+            clock: Arc::clone(clock),
+            live: Arc::new(AtomicBool::new(true)),
+            dropped_frames: Arc::default(),
+            xruns: XrunCounters::default(),
+        };
+        let reader = InputReader {
+            ring,
+            channels,
+            sample_rate,
+        };
+        (Self(callback), reader)
+    }
+
+    pub(crate) fn run(&mut self, input: &[f32]) {
+        self.0.run(input);
     }
 }
 
@@ -289,25 +337,32 @@ impl DeviceInput {
         let dropped_frames = Arc::new(AtomicU64::new(0));
         let ((stream, ring), buffer_size) =
             build_with_fallback(buffer_attempts(*config.buffer_size()), |buffer_size| {
-                let ring = Ring::new(RING_FRAMES, channels);
-                let callback = InputCallback {
-                    ring: Arc::clone(&ring),
-                    channels,
-                    sample_rate: config.sample_rate().into(),
-                    recorded_frames: 0,
-                    clock: Arc::clone(&clock),
-                    live: Arc::clone(&live),
-                    dropped_frames: Arc::clone(&dropped_frames),
+                let build = |ring_frames| {
+                    let ring = Ring::new(ring_frames, channels);
+                    let callback = InputCallback {
+                        ring: Arc::clone(&ring),
+                        channels,
+                        sample_rate: config.sample_rate().into(),
+                        recorded_frames: 0,
+                        clock: Arc::clone(&clock),
+                        live: Arc::clone(&live),
+                        dropped_frames: Arc::clone(&dropped_frames),
+                        xruns: xruns.clone(),
+                    };
+                    let stream = open_stream(&device, &config, buffer_size, callback, xruns)?;
+                    Ok((stream, ring))
                 };
-                let stream = open_stream(&device, &config, buffer_size, callback, xruns)?;
-                Ok((stream, ring))
+                build_with_room(config.sample_rate(), build, |(stream, _ring)| stream)
             })
             .map_err(open_error)?;
 
+        let device_name = device_id.as_ref().map_or_else(String::new, |id| {
+            device_name(id, device.description().ok().as_ref())
+        });
         clock.attach();
         live.store(true, Ordering::Release);
         if let Some(open) = &open {
-            OPEN_DEVICES.start(open);
+            OPEN_DEVICES.start(open, &device_name);
         }
         let input = Self {
             stream,
@@ -315,9 +370,7 @@ impl DeviceInput {
             live,
             clock,
             dropped_frames,
-            device_name: device_id.as_ref().map_or_else(String::new, |id| {
-                device_name(id, device.description().ok().as_ref())
-            }),
+            device_name,
             device_id: device_id.map_or_else(String::new, |id| id.to_string()),
             buffer_frames: match buffer_size {
                 BufferSize::Fixed(frames) => Some(frames),
@@ -386,7 +439,11 @@ mod tests {
 
     use super::*;
     #[cfg(debug_assertions)]
-    use crate::test_device::{microphone, microphone_sample, microphone_that_leaves};
+    use crate::device::RING_FRAMES;
+    #[cfg(debug_assertions)]
+    use crate::test_device::{
+        microphone, microphone_of, microphone_sample, microphone_that_leaves,
+    };
 
     fn range(
         channels: ChannelCount,
@@ -495,6 +552,7 @@ mod tests {
                 clock: Arc::clone(&clock),
                 live: Arc::new(AtomicBool::new(true)),
                 dropped_frames: Arc::clone(&dropped_frames),
+                xruns: XrunCounters::default(),
             },
             reader: InputReader {
                 ring,
@@ -665,6 +723,20 @@ mod tests {
 
         assert_eq!(first_reader.queued_frames(), 0);
         drop(second);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn only_a_microphone_that_brings_a_lot_at_once_gets_a_larger_ring() {
+        for (name, frames, ring_frames) in [
+            ("brings a block", 256, RING_FRAMES),
+            ("brings a lot", 8_192, 8_192 + 18 * 256),
+        ] {
+            let (_input, mut reader) = open(microphone_of(name, frames)).unwrap();
+
+            assert_eq!(reader.ring.capacity(), ring_frames as u64);
+            assert_records(&mut reader);
+        }
     }
 
     #[test]

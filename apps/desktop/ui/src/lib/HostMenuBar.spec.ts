@@ -19,7 +19,12 @@ vi.mock('./bindings', () => ({
 	commands: { audioHosts, openHelpLink, openLogsFolder, pluginInstallPick, settingsSet }
 }));
 
+const SPEAKERS = { id: 'host:speakers', name: 'Speakers', isInput: false, isThere: true };
+const HEADSET = { id: 'host:headset', name: 'Headset', isInput: false, isThere: true };
+
 const props = (overrides: Partial<ComponentProps<typeof HostMenuBar>> = {}) => ({
+	audioClock: 'auto',
+	clockDevices: [SPEAKERS],
 	audioHost: 'auto' as const,
 	snapWindows: true,
 	askBeforeClosing: true,
@@ -339,7 +344,13 @@ describe('HostMenuBar', () => {
 					within(screen.getByRole('menu', { name: 'Settings' }))
 						.getAllByRole('menuitem')
 						.map((entry) => entry.textContent?.trim())
-				).toEqual(['Install plugin…', 'Remove plugin', 'Modules without a window', 'Audio host']);
+				).toEqual([
+					'Install plugin…',
+					'Remove plugin',
+					'Modules without a window',
+					'Audio host',
+					'Audio clock'
+				]);
 				expect(screen.queryByRole('menuitem', { name: 'Graphics' })).not.toBeInTheDocument();
 				expect(screen.queryByRole('menuitemcheckbox')).not.toBeInTheDocument();
 				expect(screen.queryByRole('separator')).not.toBeInTheDocument();
@@ -429,7 +440,8 @@ describe('HostMenuBar', () => {
 					'Remove plugin',
 					'Modules without a window',
 					'Graphics',
-					'Audio host'
+					'Audio host',
+					'Audio clock'
 				]);
 				expect(graphicsItem()).toHaveAttribute('aria-haspopup', 'menu');
 				expect(graphicsItem()).toBeEnabled();
@@ -790,6 +802,125 @@ describe('HostMenuBar', () => {
 					.getAllByRole('menuitemradio')
 					.map((entry) => entry.textContent?.trim())
 			).toEqual(['Automatisch', 'PipeWire', 'PulseAudio', 'ALSA']);
+		});
+	});
+
+	describe('the Audio clock submenu of Settings', () => {
+		const clockItem = () => screen.getByRole('menuitem', { name: 'Audio clock' });
+		const submenu = () => screen.getByRole('menu', { name: 'Audio clock' });
+		const radio = (name: string) => within(submenu()).getByRole('menuitemradio', { name });
+		const radioTexts = () =>
+			within(submenu())
+				.getAllByRole('menuitemradio')
+				.map((entry) => entry.textContent?.trim());
+		const openClock = async () => {
+			await openMenu('Settings');
+			await fireEvent.click(clockItem());
+			await screen.findByRole('menu', { name: 'Audio clock' });
+		};
+
+		it('offers Auto, the timer and the open devices, with the stored one marked', async () => {
+			render(HostMenuBar, props({ audioClock: 'timer', clockDevices: [SPEAKERS, HEADSET] }));
+
+			await openClock();
+
+			expect(radioTexts()).toEqual(['Auto', 'Timer', 'Speakers', 'Headset']);
+			expect(radio('Timer')).toBeChecked();
+			expect(within(submenu()).getAllByRole('menuitemradio', { checked: true })).toHaveLength(1);
+		});
+
+		it('says what the clock does, and what happens while it is missing', async () => {
+			render(HostMenuBar, props());
+
+			await openClock();
+
+			expect(
+				within(submenu()).getByText(/While the clock you picked is missing, the timer takes over/)
+			).toBeInTheDocument();
+		});
+
+		it('says of a device that records that it is an input, and of the stored one that it is missing', async () => {
+			const microphone = { ...HEADSET, id: 'host:microphone', isInput: true };
+			const missing = { ...microphone, id: 'host:gone', name: 'Interface', isThere: false };
+			render(
+				HostMenuBar,
+				props({ audioClock: 'host:gone', clockDevices: [HEADSET, microphone, missing] })
+			);
+
+			await openClock();
+
+			expect(radioTexts()).toEqual([
+				'Auto',
+				'Timer',
+				'Headset',
+				'Headset (input)',
+				'Interface (input) (missing)'
+			]);
+			expect(radio('Interface (input) (missing)')).toBeChecked();
+		});
+
+		it.each([
+			['Auto', 'auto'],
+			['Timer', 'timer'],
+			['Speakers', 'host:speakers']
+		])('stores %s when the user picks it, and closes everything', async (name, stored) => {
+			render(HostMenuBar, props({ audioClock: 'host:other' }));
+			await openClock();
+
+			await fireEvent.click(radio(name));
+
+			expect(settingsSet).toHaveBeenCalledExactlyOnceWith('audio.clock', stored);
+			expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+		});
+
+		it('keeps its list while it is open when a device comes or goes, and has the new one after that', async () => {
+			const { rerender } = render(HostMenuBar, props({ clockDevices: [SPEAKERS, HEADSET] }));
+			await openClock();
+
+			await rerender(props({ clockDevices: [HEADSET] }));
+			expect(radioTexts()).toEqual(['Auto', 'Timer', 'Speakers', 'Headset']);
+
+			await fireEvent.click(title('Settings'));
+			await openClock();
+			expect(radioTexts()).toEqual(['Auto', 'Timer', 'Headset']);
+		});
+
+		it('follows the stored clock while it is open', async () => {
+			const { rerender } = render(HostMenuBar, props());
+			await openClock();
+
+			await rerender(props({ audioClock: 'host:speakers' }));
+
+			expect(radio('Speakers')).toBeChecked();
+			expect(radio('Auto')).not.toBeChecked();
+		});
+
+		it('warns and carries on when the host does not take the clock', async () => {
+			const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			settingsSet.mockRejectedValue(new Error('no IPC'));
+			render(HostMenuBar, props());
+			await openClock();
+
+			await fireEvent.click(radio('Timer'));
+
+			await waitFor(() =>
+				expect(warn).toHaveBeenCalledWith('cannot store the audio clock', new Error('no IPC'))
+			);
+		});
+
+		it('speaks Dutch on a Dutch system', async () => {
+			vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['nl-NL']);
+			const missing = { ...HEADSET, isInput: true, isThere: false };
+			render(HostMenuBar, props({ clockDevices: [missing] }));
+
+			await fireEvent.click(title('Instellingen'));
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'Audioklok' }));
+
+			expect(
+				within(screen.getByRole('menu', { name: 'Audioklok' }))
+					.getAllByRole('menuitemradio')
+					.map((entry) => entry.textContent?.trim())
+			).toEqual(['Automatisch', 'Timer', 'Headset (invoer) (ontbreekt)']);
 		});
 	});
 

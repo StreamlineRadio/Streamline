@@ -13,14 +13,20 @@ vi.mock('./lib/bindings', () => ({
 	}
 }));
 
-function launchWithSystemLanguages(languages: string[]) {
+let app: object;
+
+async function launchWithSystemLanguages(languages: string[]) {
 	vi.spyOn(navigator, 'languages', 'get').mockReturnValue(languages);
 	document.body.innerHTML = '<div id="app"></div>';
-	return import('./main');
+	app = (await import('./main')).default;
 }
 
 describe('main', () => {
-	afterEach(() => {
+	afterEach(async () => {
+		// The app has timers, which outlive the page of the test otherwise. `resetModules` gives every
+		// launch a Svelte of its own, and only that one knows its app.
+		const { unmount } = await import('svelte');
+		await unmount(app);
 		clearMocks();
 		history.replaceState(null, '', '/');
 		delete window.popOut;

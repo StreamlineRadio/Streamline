@@ -411,7 +411,8 @@ export const commands = {
 	/**
 	 * Stores the value and publishes it to the store. A value outside the key's range is refused,
 	 * and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes. A new
-	 * `audio.host` lists the devices of that host and reopens the output on it once it is stored.
+	 * `audio.host` lists the devices of that host and reopens the output on it once it is stored, and a
+	 * new `audio.clock` paces the engine at once.
 	 */
 	settingsSet: (key: SettingKey, value: SettingValue, options?: InvokeOptions) => __TAURI_INVOKE<null>("settings_set", { key, value }, options),
 	/** Tells the store the webview applied the last update it got. */
@@ -827,8 +828,13 @@ export type HealthFrame = {
 	 *  frame they were planned for.
 	 */
 	lateEvents: number,
-	/**  Device callbacks that played silence because the output ring had no block for them. */
+	/**
+	 *  Device callbacks that played silence because the output ring had no block for them, and times
+	 *  that an input device had no sound ready.
+	 */
 	deviceUnderruns: number,
+	/**  Times that sound for or from a device was thrown away, because too much of it was waiting. */
+	deviceOverruns: number,
 	/**  Input frames the encoders dropped because they fell behind. */
 	encoderDropoutsPcm: number,
 	/**  Encoded bytes the encoders dropped because their sinks fell behind. */

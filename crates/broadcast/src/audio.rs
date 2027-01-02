@@ -1,7 +1,7 @@
 //! The app's audio engine: the players into the master bus on the render thread, played on the
-//! output device, which is the engine's clock. Players come and go while it runs. Encoders read taps
-//! on the master bus's out. When the device doesn't open or goes missing, the engine runs on the
-//! timer and the encoders go on.
+//! output device, which is the engine's clock unless the user picked another one (see `clock`).
+//! Players come and go while it runs. Encoders read taps on the master bus's out. When the clock
+//! doesn't open or goes missing, the engine runs on the timer and the encoders go on.
 
 use std::io;
 use std::mem;
@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use streamline_audio::backend::{Backend, UnknownBackend};
-use streamline_audio::clock::ClockState;
+use streamline_audio::clock::{ClockState, clock_devices};
 use streamline_audio::device::{
     DeviceError, FoundOutput, HostFallback, find_default_on_host_of, find_output,
     has_output_device, is_on_other_host,
@@ -32,11 +32,12 @@ use streamline_audio::tap::{TapHandle, TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
 use streamline_core::health::Health;
 use streamline_core::lifecycle::Lifecycle;
-use streamline_core::settings::{AudioHost, Settings};
+use streamline_core::settings::{AudioHost, Settings, SettingsError};
 use streamline_core::store::Store;
 use streamline_core::toasts::{Toast, Toasts};
 use tokio::runtime::Handle;
 
+use crate::clock::ClockPicker;
 use crate::local_output::{self, LocalOutput, OutputError, VolumeStore, VolumeToStore};
 
 /// About 2 seconds, like the PCM ring of the encoder it feeds (ENC-01).
@@ -59,7 +60,10 @@ pub struct AudioEngine {
     backend: Backend,
     store: Arc<Store>,
     stats: StatsHandle,
+    /// Of the Local Output, whether it paces the engine or not.
     clock: Arc<ClockState>,
+    /// Outside `parts`, so a new clock never waits for a device that opens.
+    clock_picker: Mutex<ClockPicker>,
     /// The node number of the next player.
     next_node: AtomicU32,
     /// Outside `parts`, so a new volume never waits for a device that opens.
@@ -252,8 +256,9 @@ pub fn change_host(audio_engine: Option<&AudioEngine>, toasts: &Toasts, host: Au
     }
 }
 
-/// Puts the output at the stored volume, then follows it until the engine stops or is dropped:
-/// the Local Output shows a device that went missing or came back, a picked device that is gone or
+/// Puts the output at the stored volume and the engine on the picked clock, then follows both until
+/// the engine stops or is dropped: a picked clock that comes back paces the engine again, the Local
+/// Output shows a device that went missing or came back, a picked device that is gone or
 /// wasn't there at start opens once it is there, any other gives way to the default device, the
 /// default device opens once there is one when there was none at start, and the volume is stored
 /// once it stays put for a look. A volume no look has stored yet is stored at quit.
@@ -267,6 +272,9 @@ pub fn follow_output(
     audio_engine
         .set_output_volume(stored_volume)
         .expect("a new engine runs");
+    audio_engine
+        .pick_clock(&settings)
+        .expect("the settings load");
     let volume_store = Arc::new(VolumeStore::new(
         audio_engine.output_volume.clone(),
         settings,
@@ -286,6 +294,7 @@ pub fn follow_output(
             let Some(audio_engine) = audio_engine.upgrade() else {
                 return;
             };
+            audio_engine.lock_clock_picker().follow(&clock_devices());
             match audio_engine.check_output(Instant::now()) {
                 OutputLook::Stopped => return,
                 OutputLook::Fine => {}
@@ -364,11 +373,11 @@ impl AudioEngine {
         let clock = ClockState::new();
         let publishers = PlayerPublishers::default();
         let (fan_out, levels) = start_fan_out(store, &publishers)?;
-        let mut engine = Engine::start_without_output_ring(
-            graph(&master, &[], &[]),
-            backend.clock(Arc::clone(&clock)),
-            levels,
-        )?;
+        let engine_clock = backend.clock(Arc::clone(&clock));
+        let clock_picker =
+            ClockPicker::new(Arc::clone(store), engine_clock.choice(), Arc::clone(&clock));
+        let mut engine =
+            Engine::start_without_output_ring(graph(&master, &[], &[]), engine_clock, levels)?;
         let mut sink = engine
             .output_sink(backend, Arc::clone(&clock))
             .expect("a new engine has its sink");
@@ -403,6 +412,7 @@ impl AudioEngine {
             store: Arc::clone(store),
             stats: engine.stats_handle(),
             clock,
+            clock_picker: Mutex::new(clock_picker),
             next_node: AtomicU32::new(1),
             output_volume: sink.volume(),
             toasts,
@@ -591,6 +601,20 @@ impl AudioEngine {
         !self.output_volume.is_silenced()
     }
 
+    /// Lets the clock that `audio.clock` picks pace the engine. It reads the setting itself, so of two
+    /// changes at the same time the one that was stored last wins.
+    pub fn pick_clock(&self, settings: &Settings) -> Result<(), SettingsError> {
+        let mut clock_picker = self.lock_clock_picker();
+        clock_picker.pick(settings.audio_clock()?, &clock_devices());
+        Ok(())
+    }
+
+    fn lock_clock_picker(&self) -> MutexGuard<'_, ClockPicker> {
+        self.clock_picker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Lets the Local Output follow the clock and the volume. Skips the look while a device opens,
     /// since that holds the lock for up to seconds.
     fn check_output(&self, now: Instant) -> OutputLook {
@@ -751,7 +775,7 @@ impl AudioEngine {
             .as_ref()
             .and_then(|parts| parts.sink.device_id().map(str::to_owned));
         serde_json::json!({
-            "clock": match self.clock.source() {
+            "clock": match self.lock_clock_picker().source() {
                 ClockSource::Device => "device",
                 ClockSource::Timer => "timer",
             },
@@ -760,6 +784,7 @@ impl AudioEngine {
             "lateEvents": stats.late_events,
             "refusedEvents": stats.refused_events,
             "deviceUnderruns": stats.device_underruns,
+            "deviceOverruns": stats.device_overruns,
             "deviceBackendErrors": stats.device_backend_errors,
             "deviceRealtimeRefusals": stats.device_realtime_refusals,
             "sinkDroppedBlocks": stats.sink_dropped_blocks,
@@ -2091,9 +2116,14 @@ mod tests {
             timer: TimerClock::new(),
             stall: Arc::clone(stall),
         };
+        let clock_state = ClockState::new();
+        let clock_picker = ClockPicker::new(
+            Arc::clone(&host.store),
+            Backend::Null.clock(Arc::clone(&clock_state)).choice(),
+            Arc::clone(&clock_state),
+        );
         let mut engine =
             Engine::start_without_output_ring(graph(&master, &[], &[]), clock, levels).unwrap();
-        let clock_state = ClockState::new();
         let sink = engine
             .output_sink(Backend::Null, Arc::clone(&clock_state))
             .unwrap();
@@ -2102,6 +2132,7 @@ mod tests {
             store: Arc::clone(&host.store),
             stats: engine.stats_handle(),
             clock: clock_state,
+            clock_picker: Mutex::new(clock_picker),
             next_node: AtomicU32::new(1),
             output_volume: sink.volume(),
             toasts: Arc::clone(&host.toasts),

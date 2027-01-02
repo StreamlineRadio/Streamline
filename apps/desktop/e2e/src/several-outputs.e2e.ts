@@ -10,10 +10,14 @@ import { canRunSoundServer, OUTPUT_NAME, SoundServer } from './sound-server.ts';
 import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
-/** The app looks for a lost output after 1, 2, 4 and 8 s, and opens it at the first look that finds it. */
+/** The app looks for a lost output after 1, 2, 4 and 8 s, and at once when it is in the list again. */
 const RETURN_TIMEOUT_MS = 20_000;
 /** Longer than the app takes to open a device. */
 const OPEN_MS = 1_000;
+/** After this the app has looked for a lost output three times, and does so again 7 s later. */
+const THREE_LOOKS_MS = 8_000;
+/** The app lists the devices every 2 s. */
+const LISTED_MS = 5_000;
 const FIRST = 'output-first';
 const SECOND = 'output-second';
 const HEADPHONES = 'streamline-e2e-headphones';
@@ -211,9 +215,13 @@ describe('several Local Outputs', { skip: !hasSoundServer }, () => {
 			async () => Number((await readStats(app.inspect)).engine.blocks) > Number(blocks) + 100
 		);
 
+		await sleep(THREE_LOOKS_MS);
 		await soundServer.addOutput(HEADPHONES);
+		const addedAt = performance.now();
 
 		await waitForOpenDevices(SPEAKERS_ID, HEADPHONES_ID);
+		const waitedMs = performance.now() - addedAt;
+		assert.ok(waitedMs < LISTED_MS, `it played after ${waitedMs} ms`);
 		await waitForView(SECOND, second);
 		assert.deepEqual(await windowView(FIRST), first);
 	});
@@ -296,5 +304,36 @@ describe('several Local Outputs', { skip: !hasSoundServer }, () => {
 			status: '',
 			volume: '0.0 dB'
 		});
+	});
+
+	it('move to the next default device when theirs goes, also when another one plays there', async () => {
+		const outputs = await app.inspect.call<unknown[]>('store_dump');
+		const first = outputs.find(
+			(entry) => isRecord(entry) && entry.interface === 'streamline:local-output@1'
+		);
+		assert.ok(isRecord(first) && typeof first.instance === 'string');
+		const onTheDefault = first.instance;
+		const onHeadphones = await addOutput();
+		await pick(onHeadphones, HEADPHONES_ID);
+		await waitForOpenDevices(SPEAKERS_ID, HEADPHONES_ID);
+
+		await soundServer.unplug();
+
+		await waitForOpenDevices(HEADPHONES_ID);
+		for (const windowId of [onTheDefault, onHeadphones]) {
+			await waitForView(windowId, { picked: `${HEADPHONES} (default)`, status: '' });
+			const title = await app.ui.executeScript<string>(
+				`return document
+					.querySelector('[data-window-id="' + arguments[0] + '"]')
+					.getAttribute('aria-label');`,
+				windowId
+			);
+			assert.equal(title, `Local Output: ${HEADPHONES}`);
+		}
+
+		// The headphones stay the default device.
+		await soundServer.addOutput(OUTPUT_NAME);
+		await sleep(LISTED_MS);
+		assert.deepEqual(await openDevices(), [HEADPHONES_ID]);
 	});
 });

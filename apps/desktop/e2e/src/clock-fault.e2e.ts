@@ -25,7 +25,7 @@ const SHELL_TIMEOUT_MS = 30_000;
 const TONE_SECONDS = 120;
 /** How much of the stream is heard on each clock. */
 const HEARD_SECONDS = 2;
-/** The app looks for a lost output after 1, 2, 4 and 8 s, and opens it at the first look that finds it. */
+/** The app looks for a lost output after 1, 2, 4 and 8 s, and at once when it is in the list again. */
 const RETURN_TIMEOUT_MS = 20_000;
 const QUIET_TIMEOUT_MS = 20_000;
 /** From the smallest to the largest is the biggest change. The app starts with 256. */

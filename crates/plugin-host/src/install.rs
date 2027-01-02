@@ -332,6 +332,7 @@ mod tests {
     const LOGGER: &str = "com.alice.logger";
     const WAIT: Duration = Duration::from_secs(20);
     const STARTS: &str = "(component)";
+    const OUT_PORT: &str = "[[ports]]\nname = \"out\"\nlabel = \"Out\"\ntype = \"output\"\n";
     const TRAPS_AT_START: &str = "(component
         (core module $module (func $start unreachable) (start $start))
         (core instance (instantiate $module)))";
@@ -706,19 +707,77 @@ mod tests {
     }
 
     #[test]
-    fn a_version_that_gives_the_place_back_leaves_no_ports_behind() {
+    fn a_version_that_gives_the_place_back_leaves_no_name_or_ports_behind() {
         let rig = Rig::new();
         rig.install(logger()).unwrap();
-        let port = "[[ports]]\nname = \"out\"\nlabel = \"Out\"\ntype = \"output\"\n";
-        let has_port = package(&[
-            file("manifest.toml", manifest(LOGGER, "2.0.0") + port),
+        rig.can_run(LOGGER).unwrap();
+        let newer = manifest(LOGGER, "2.0.0").replace("Logger", "Wall") + OUT_PORT;
+        let refused = package(&[
+            file("manifest.toml", newer),
             stored_file("logic.wasm", wat::parse_str(TRAPS_AT_START).unwrap()),
         ]);
 
-        rig.install(has_port).unwrap_err();
+        rig.install(refused).unwrap_err();
 
+        assert_eq!(
+            vec![rig.lifecycle.name_of(LOGGER).unwrap()],
+            named("Logger")
+        );
         let known = rig.lifecycle.known_plugins().borrow().clone();
         assert!(known.read[LOGGER].ports.is_empty(), "{known:?}");
+    }
+
+    #[test]
+    fn a_refused_version_of_a_plugin_that_was_never_read_leaves_nothing_behind() {
+        let rig = Rig::new();
+        // It is turned off before anything of it is read.
+        let hung = rig.lifecycle.reader.hang();
+        rig.install(logger()).unwrap();
+        rig.lifecycle.set_enabled(LOGGER, false).unwrap();
+        drop(hung);
+        let newer = manifest(LOGGER, "2.0.0").replace("Logger", "Wall") + OUT_PORT;
+        let refused = package(&[
+            file("manifest.toml", newer),
+            stored_file("logic.wasm", "not a component"),
+        ]);
+
+        rig.install(refused).unwrap_err();
+
+        assert_eq!(rig.lifecycle.name_of(LOGGER), None);
+        let known = rig.lifecycle.known_plugins().borrow().clone();
+        assert_eq!(known.read.get(LOGGER), None);
+        // A switch waits for the database, so all that was written before it is there.
+        rig.lifecycle.set_hidden(LOGGER, true).unwrap();
+        let database = rig.database();
+        assert!(!crate::names::load(&database).unwrap().contains_key(LOGGER));
+        assert!(!crate::ports::load(&database).unwrap().contains_key(LOGGER));
+
+        rig.lifecycle.set_enabled(LOGGER, true).unwrap();
+        rig.can_run(LOGGER).unwrap();
+        assert_eq!(
+            vec![rig.lifecycle.name_of(LOGGER).unwrap()],
+            named("Logger")
+        );
+        let known = rig.lifecycle.known_plugins().borrow().clone();
+        assert!(known.read[LOGGER].ports.is_empty(), "{known:?}");
+    }
+
+    #[test]
+    fn the_name_and_ports_of_a_version_that_runs_are_taken_over() {
+        let rig = Rig::new();
+        rig.install(logger()).unwrap();
+        rig.can_run(LOGGER).unwrap();
+        let newer = manifest(LOGGER, "2.0.0").replace("Logger", "Wall") + OUT_PORT;
+
+        rig.install(package(&[
+            file("manifest.toml", newer),
+            stored_file("logic.wasm", wat::parse_str(STARTS).unwrap()),
+        ]))
+        .unwrap();
+
+        assert_eq!(rig.state(LOGGER)["name"], serde_json::json!({"en": "Wall"}));
+        let known = rig.lifecycle.known_plugins().borrow().clone();
+        assert_eq!(known.read[LOGGER].ports[0].name, "out");
     }
 
     #[test]

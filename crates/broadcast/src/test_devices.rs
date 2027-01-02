@@ -3,8 +3,11 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Instant;
 
-use streamline_audio::device::{DeviceError, FoundOutput};
+use streamline_audio::device::{DeviceError, FoundOutput, OutputDevice};
+use streamline_audio::device_list::{DeviceList, InputDevice};
+use streamline_audio::device_watch::SeenDevices;
 use streamline_audio::input::FoundInput;
 use streamline_audio::test_device::{
     self, microphone, microphone_elsewhere, silent_device, silent_device_elsewhere, stand_still,
@@ -40,6 +43,8 @@ pub struct TestDevice {
     is_microphone: bool,
     pub is_there: bool,
     pub opens: bool,
+    /// How many times it was found to play on.
+    tries: usize,
 }
 
 impl TestDevice {
@@ -51,6 +56,7 @@ impl TestDevice {
             is_microphone,
             is_there: true,
             opens: true,
+            tries: 0,
         }
     }
 
@@ -148,6 +154,50 @@ impl TestDevices {
         change(devices.iter_mut().find(|other| other.name == name).unwrap());
     }
 
+    /// The device is the default one of its host from here on, while it is there.
+    pub fn make_default(&self, name: &str) {
+        let mut devices = self.0.devices.lock().unwrap();
+        let index = devices.iter().position(|other| other.name == name).unwrap();
+        devices[..=index].rotate_right(1);
+    }
+
+    /// How many times the app wanted to play on the device and found it there.
+    pub fn tries(&self, name: &str) -> usize {
+        let device = self.device(|device| device.name == name);
+        device.unwrap().tries
+    }
+
+    /// What `DeviceWatch` has once it asked this host at `asked_at`.
+    pub fn seen(&self, host: AudioHost, asked_at: Instant) -> SeenDevices {
+        let devices = self.0.devices.lock().unwrap();
+        let there = |is_microphone: bool| {
+            let devices = devices.iter().filter(move |device| {
+                device.is_there && device.is_microphone == is_microphone && device.host() == host
+            });
+            devices
+                .enumerate()
+                .map(|(index, device)| (device.id(), device.name.to_owned(), index == 0))
+        };
+        let outputs = there(false).map(|(id, name, is_default)| OutputDevice {
+            id,
+            name,
+            is_default,
+        });
+        let inputs = there(true).map(|(id, name, is_default)| InputDevice {
+            id,
+            name,
+            is_default,
+            channels: None,
+        });
+        SeenDevices {
+            asked_at: Some(asked_at),
+            devices: Arc::new(DeviceList {
+                outputs: outputs.collect(),
+                inputs: inputs.collect(),
+            }),
+        }
+    }
+
     /// The device stops calling back, or goes on.
     pub fn stand_still(&self, name: &str, stands_still: bool) {
         let device = self.device(|device| device.name == name).unwrap();
@@ -232,10 +282,15 @@ impl TestDevices {
     }
 
     fn default_of(&self, host: AudioHost) -> Option<FoundOutput> {
-        let is_default =
-            |device: &TestDevice| device.is_there && !device.is_microphone && device.host() == host;
-        let default = self.device(is_default);
-        default.map(|device| device.found())
+        self.play_on(|device| !device.is_microphone && device.host() == host)
+    }
+
+    fn play_on(&self, matches: impl Fn(&TestDevice) -> bool) -> Option<FoundOutput> {
+        let mut devices = self.0.devices.lock().unwrap();
+        let mut there = devices.iter_mut().filter(|device| device.is_there);
+        let device = there.find(|device| matches(device))?;
+        device.tries += 1;
+        Some(device.found())
     }
 }
 
@@ -250,9 +305,8 @@ impl Devices for TestDevices {
             return self.default_of(host).ok_or(DeviceError::NoDefault);
         };
         self.wait_for(self.host_of(device_id));
-        let found = self.device(|device| device.is_there && device.id() == device_id);
-        let missing = || DeviceError::NotFound(device_id.to_owned());
-        Ok(found.ok_or_else(missing)?.found())
+        let found = self.play_on(|device| device.id() == device_id);
+        found.ok_or_else(|| DeviceError::NotFound(device_id.to_owned()))
     }
 
     fn find_default_beside(&self, lost_id: &str) -> Option<FoundOutput> {

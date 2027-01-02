@@ -79,7 +79,7 @@ const {
 	deckSeek: vi.fn(),
 	deckLoadFile: vi.fn(async () => null),
 	outputTryDelay: vi.fn(async () => null),
-	subscriptions: [] as Array<{ onmessage: (messages: unknown[]) => void }[]>
+	subscriptions: [] as Array<{ onmessage: (messages: unknown[], live?: unknown[]) => void }[]>
 }));
 
 vi.mock('./lib/bindings', () => ({
@@ -175,8 +175,8 @@ describe('App', () => {
 		windowDefaultsMerge.mockClear();
 		subscriptions.length = 0;
 		storeSubscribe.mockImplementation(async (onUpdate) => {
-			const onmessage = (messages: unknown[]) =>
-				onUpdate.onmessage({ messages: messages.map(withModuleSwitches), live: [] });
+			const onmessage = (messages: unknown[], live: unknown[] = []) =>
+				onUpdate.onmessage({ messages: messages.map(withModuleSwitches), live });
 			subscriptions.push([{ onmessage }]);
 			onmessage([{ kind: 'snapshot', epoch: 1, seq: 0, entries: [] }]);
 		});
@@ -657,6 +657,32 @@ describe('App', () => {
 			await hostSends({ kind: 'snapshot', epoch: 1, seq, entries });
 		}
 
+		function listLayouts() {
+			const { id, name, isActive, createdAt, updatedAt } = deckLayout;
+			const summary = { id, name, isActive, createdAt, updatedAt };
+			const other = { ...summary, id: 'evening', name: 'Evening', isActive: false };
+			layoutList.mockResolvedValue([summary, other]);
+		}
+
+		async function pickEvening() {
+			await fireEvent.click(screen.getByRole('menuitem', { name: 'View' }));
+			await fireEvent.click(await screen.findByRole('menuitem', { name: 'Layout' }));
+			await fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Evening' }));
+		}
+
+		const removed = (instance: string, storeInterface: string) => ({
+			kind: 'removed',
+			epoch: 1,
+			seq: ++seq,
+			instance,
+			interface: storeInterface
+		});
+
+		const windowIds = () =>
+			[...document.querySelectorAll<HTMLElement>('[data-window-id]')].map(
+				(element) => element.dataset.windowId
+			);
+
 		/** Every text that a Deck and a Local Output show in the place of their messages from now on. */
 		function recordTexts() {
 			const texts = { deck: new Set<string>(), output: new Set<string>() };
@@ -675,10 +701,7 @@ describe('App', () => {
 		}
 
 		it('says nothing of it in the windows of a layout, neither the old one nor the new one', async () => {
-			const { id, name, isActive, createdAt, updatedAt } = deckLayout;
-			const summary = { id, name, isActive, createdAt, updatedAt };
-			const other = { ...summary, id: 'evening', name: 'Evening', isActive: false };
-			layoutList.mockResolvedValue([summary, other]);
+			listLayouts();
 			let endTheSwitch!: (isSwitched: boolean) => void;
 			layoutSwitch.mockReturnValueOnce(new Promise((resolve) => (endTheSwitch = resolve)));
 			await open({ ...deckLayout, instances: [deck, { ...output, id: 'output-a' }] }, [
@@ -686,20 +709,19 @@ describe('App', () => {
 				{ instance: 'output-a', interface: OUTPUT, state: openOutput }
 			]);
 			const texts = recordTexts();
-			await fireEvent.click(screen.getByRole('menuitem', { name: 'View' }));
-			await fireEvent.click(await screen.findByRole('menuitem', { name: 'Layout' }));
-			await fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Evening' }));
+			await pickEvening();
 
-			const removed = { kind: 'removed', epoch: 1 };
-			await hostSends(
-				{ ...removed, seq: ++seq, instance: 'deck-a', interface: DECK },
-				{ ...removed, seq: ++seq, instance: 'output-a', interface: OUTPUT }
-			);
+			await hostSends(removed('deck-a', DECK), removed('output-a', OUTPUT));
 			expect(screen.getByRole('region', { name: 'Deck: A' })).toBeInTheDocument();
 			layoutActive.mockResolvedValue(evening);
 			endTheSwitch(true);
 
-			const encodersWindow = await screen.findByRole('region', { name: 'Encoders' });
+			// They wait a second for it, and no longer.
+			const encodersWindow = await screen.findByRole(
+				'region',
+				{ name: 'Encoders' },
+				{ timeout: 3_000 }
+			);
 			expect(screen.getByRole('region', { name: 'Deck: B' })).toBeInTheDocument();
 			expect(texts).toEqual({ deck: new Set(['Drop a song here']), output: new Set(['', 'A']) });
 			expect(within(encodersWindow).queryByText('No encoders yet')).not.toBeInTheDocument();
@@ -708,6 +730,147 @@ describe('App', () => {
 			expect(texts).toEqual({ deck: new Set(['Drop a song here']), output: new Set(['', 'A']) });
 			answerTheList([]);
 			expect(await within(encodersWindow).findByText('No encoders yet')).toBeInTheDocument();
+		});
+
+		it('shows the song of a deck that goes along all the time, where it is', async () => {
+			listLayouts();
+			const currentSong = { id: null, title: 'The song', artist: null, album: null };
+			const playing = { ...emptyDeck, currentSong, duration: 60, isReady: true, isPlaying: true };
+			await open(deckLayout, [
+				{ instance: 'deck-a', interface: DECK, state: { ...playing, position: 12.5 } }
+			]);
+			const texts = recordTexts();
+			const positions = new Set<string>();
+			const observer = new MutationObserver(() => {
+				const shown = document.querySelector('[data-testid="deck-position"]');
+				if (shown) positions.add(shown.textContent!.trim());
+			});
+			observer.observe(document.body, { childList: true, characterData: true, subtree: true });
+			onTestFinished(() => observer.disconnect());
+			layoutActive.mockResolvedValue({
+				...evening,
+				instances: [{ ...deck, id: 'deck-b' }]
+			});
+
+			await pickEvening();
+			await hostSends(removed('deck-a', DECK));
+			await hostSends(patch('deck-b', DECK, playing));
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(windowIds()).toEqual(['deck-a']);
+			const position = { instance: 'deck-b', interface: DECK, field: 'position', value: 12.5 };
+			subscriptions[0][0].onmessage([], [position]);
+
+			await vi.waitFor(() => expect(windowIds()).toEqual(['deck-b']));
+			expect(texts.deck).toEqual(new Set(['The song']));
+			expect(positions).toEqual(new Set(['0:12.5']));
+		});
+
+		describe('of another layout', () => {
+			const noDevice = { deviceId: null, deviceName: null, status: 'none', volume: 1 };
+			const opening = { ...noDevice, status: 'opening' };
+			const whole = {
+				open: 'Local Output: A | A |',
+				none: 'Local Output: no device | No output device | No output device. The stream keeps going.',
+				opening: 'Local Output | No output device | Opening the device. The stream keeps going.'
+			};
+
+			/** All that the Local Outputs show from now on, with their titles. */
+			function recordOutputs() {
+				const shown = new Set<string>();
+				const observer = new MutationObserver(() => {
+					for (const moduleWindow of document.querySelectorAll('[data-window-id^="output-"]')) {
+						const parts = ['[data-title-text]', 'option', '[data-testid="local-output-status"]'];
+						const texts = parts.map(
+							(part) => moduleWindow.querySelector(part)?.textContent?.trim() ?? ''
+						);
+						shown.add(texts.join(' | ').trim());
+						expect(moduleWindow).toHaveAccessibleName(texts[0]);
+					}
+				});
+				observer.observe(document.body, {
+					attributes: true,
+					childList: true,
+					characterData: true,
+					subtree: true
+				});
+				onTestFinished(() => observer.disconnect());
+				return shown;
+			}
+
+			async function openOutputAndPickEvening(state: object) {
+				listLayouts();
+				await open({ ...deckLayout, instances: [{ ...output, id: 'output-a' }] }, [
+					{ instance: 'output-a', interface: OUTPUT, state }
+				]);
+				await vi.waitFor(() => expect(windowIds()).toEqual(['output-a']));
+				layoutActive.mockResolvedValue({
+					...evening,
+					instances: [{ ...output, id: 'output-b' }]
+				});
+				const shown = recordOutputs();
+				await pickEvening();
+				await hostSends(removed('output-a', OUTPUT));
+				return shown;
+			}
+
+			const oldWindowStays = async () => {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				expect(windowIds()).toEqual(['output-a']);
+			};
+
+			it('shows a Local Output whole all the time, and the new one once its device is open', async () => {
+				const shown = await openOutputAndPickEvening(openOutput);
+				await oldWindowStays();
+				await hostSends(patch('output-b', OUTPUT, opening));
+				await oldWindowStays();
+
+				await hostSends(patch('output-b', OUTPUT, openOutput));
+
+				await vi.waitFor(() => expect(windowIds()).toEqual(['output-b']));
+				expect(shown).toEqual(new Set([whole.open]));
+			});
+
+			it('shows one without a device whole all the time too', async () => {
+				const shown = await openOutputAndPickEvening(noDevice);
+				await oldWindowStays();
+
+				await hostSends(patch('output-b', OUTPUT, noDevice));
+
+				await vi.waitFor(() => expect(windowIds()).toEqual(['output-b']));
+				expect(shown).toEqual(new Set([whole.none]));
+			});
+
+			it('says that a device opens when that takes more than a second', async () => {
+				const shown = await openOutputAndPickEvening(openOutput);
+				await hostSends(patch('output-b', OUTPUT, opening));
+
+				await vi.waitFor(() => expect(windowIds()).toEqual(['output-b']), { timeout: 3_000 });
+
+				expect(shown).toEqual(new Set([whole.open, whole.opening]));
+			});
+
+			it('keeps the name of a plugin that is gone in its title', async () => {
+				const MODULE = 'streamline:module@1';
+				const plugin = { ...deck, id: 'plugin-a', moduleId: 'com.alice.jingles', title: '' };
+				const gone = { status: 'stopped', stopReason: 'notInstalled', name: { en: 'Jingles' } };
+				listLayouts();
+				let endTheSwitch!: (isSwitched: boolean) => void;
+				layoutSwitch.mockReturnValueOnce(new Promise((resolve) => (endTheSwitch = resolve)));
+				await open({ ...deckLayout, instances: [plugin] }, [
+					{ instance: 'plugin-a', interface: MODULE, state: gone }
+				]);
+				const moduleWindow = await screen.findByRole('region', { name: 'Jingles' });
+				await pickEvening();
+
+				await hostSends(removed('plugin-a', MODULE));
+
+				expect(moduleWindow).toHaveAccessibleName('Jingles');
+				expect(moduleWindow.querySelector('[data-title-pending]')).toBeNull();
+				expect(within(moduleWindow).getByText("This module isn't installed.")).toBeInTheDocument();
+				layoutActive.mockResolvedValue({ ...evening, instances: [] });
+				endTheSwitch(true);
+				await vi.waitFor(() => expect(windowIds()).toEqual([]));
+			});
 		});
 
 		it('says nothing of it in a Deck that the user adds', async () => {
@@ -756,6 +919,16 @@ describe('App', () => {
 		};
 		const noDevice = { deviceId: null, deviceName: null, status: 'none', volume: 1 };
 		const clock = { instance: 'audio-clock', interface: 'streamline:audio-clock@1', state: {} };
+		const modules = switches({
+			'streamline.local-output': {
+				builtIn: true,
+				enabled: true,
+				hidden: false,
+				name: null,
+				windowSize: null,
+				ports: []
+			}
+		});
 		let seq: number;
 
 		async function hostSends(instance: string, changes: object) {
@@ -776,7 +949,7 @@ describe('App', () => {
 				interface: OUTPUT,
 				state
 			}));
-			const entries = [switches({}), ...engine, ...states];
+			const entries = [modules, ...engine, ...states];
 			subscriptions[0][0].onmessage([{ kind: 'snapshot', epoch: 1, seq, entries }]);
 			return vi.waitFor(() => {
 				const shown = [...document.querySelectorAll<HTMLElement>('[data-window-id]')];
@@ -831,6 +1004,20 @@ describe('App', () => {
 
 			expect(moduleWindow).toHaveAccessibleName('Local Output');
 			expect(moduleWindow.querySelector(PENDING)).toBeNull();
+		});
+
+		it('says nothing when the user empties the name before the device is known', async () => {
+			const [moduleWindow] = await open([output('a', 'Booth')], {
+				a: { ...noDevice, status: 'opening' }
+			});
+			await fireEvent.dblClick(within(moduleWindow).getByText('Local Output: Booth'));
+			const field = within(moduleWindow).getByRole('textbox', { name: 'Window name' });
+
+			await fireEvent.input(field, { target: { value: '' } });
+			await fireEvent.keyDown(field, { key: 'Enter' });
+
+			expect(moduleWindow.querySelector(PENDING)).toHaveTextContent('Local Output');
+			expect(moduleWindow).toHaveAccessibleName('Local Output');
 		});
 
 		it('comes back when the user empties the name, which the field says already', async () => {

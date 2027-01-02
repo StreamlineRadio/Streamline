@@ -15,6 +15,7 @@
 	} from '@streamline/module-local-output';
 	import { hasAudioEngine } from '../lib/audio-clock';
 	import { commands } from '../lib/bindings';
+	import { orLast } from '../lib/last-state';
 	import type { HostStore } from '../lib/store.svelte';
 
 	/** `windowId` is also the instance of its output in the store. */
@@ -22,7 +23,9 @@
 
 	let pickFailure = $state<PickFailure | null>(null);
 
-	const output = $derived(readLocalOutputState(store.state(windowId, LOCAL_OUTPUT_INTERFACE)));
+	const output = $derived.by(
+		orLast(() => readLocalOutputState(store.state(windowId, LOCAL_OUTPUT_INTERFACE)))
+	);
 	const devices = $derived(
 		readOutputDevices(store.state('audio-devices', AUDIO_DEVICES_INTERFACE))
 	);

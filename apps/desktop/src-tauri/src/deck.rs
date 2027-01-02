@@ -339,8 +339,6 @@ pub struct DeckShared {
 
 pub struct DeckControl {
     shared: Arc<DeckShared>,
-    /// The id of its Deck window, which is its instance in the store.
-    instance: String,
     player: Arc<PlayerHandle>,
     inner: Mutex<Inner>,
     pump: Mutex<Option<JoinHandle<()>>>,
@@ -349,6 +347,8 @@ pub struct DeckControl {
 struct Inner {
     /// `None` once the deck has stopped. A stopped deck publishes nothing.
     deck: Option<Deck>,
+    /// The id of its Deck window, which is its instance in the store.
+    instance: String,
     /// The title of its Deck window, which the toast of the app names.
     title: String,
     /// Its level in `streamline:meters@1`, once it plays in the engine.
@@ -521,6 +521,13 @@ pub fn publish_start_failed(store: &Store, instance: &str) {
     }
 }
 
+/// Takes the state of the deck of the Deck window `instance` out of the store.
+pub fn remove_state(store: &Store, instance: &str) {
+    for interface in [DECK_INTERFACE, NOW_PLAYING_SOURCE] {
+        store.remove(instance, interface);
+    }
+}
+
 impl DeckControl {
     /// A deck for the Deck window with the id `instance` and `title`, on a deck whose thread has
     /// started. The engine plays `player()`.
@@ -532,10 +539,10 @@ impl DeckControl {
     ) -> Self {
         Self {
             shared,
-            instance: instance.into(),
             player: Arc::new(PlayerHandle::new(output)),
             inner: Mutex::new(Inner {
                 deck: Some(deck),
+                instance: instance.into(),
                 title: title.into(),
                 meter: None,
                 loads: VecDeque::new(),
@@ -587,11 +594,7 @@ impl DeckControl {
         {
             let mut inner = self.lock();
             inner.meter = Some(meter);
-            let silence = json!({"peak": [0.0, 0.0], "rms": [0.0, 0.0]});
-            self.publish(
-                DECK_INTERFACE,
-                Map::from_iter([("level".to_owned(), silence)]),
-            );
+            self.publish_silence(&inner);
             self.publish_position(&inner, 0.0);
             self.publish_changes(&mut inner);
         }
@@ -623,9 +626,23 @@ impl DeckControl {
         for deck_gone in inner.loads.drain(..).filter_map(|load| load.deck_gone) {
             let _ = deck_gone.send(());
         }
+        remove_state(&self.shared.store, &inner.instance);
+    }
+
+    /// Goes along to the Deck window `instance` of another layout, with all that is in the deck. The
+    /// store has its state under both windows then: the one that it left goes with `remove_state`, once
+    /// its player publishes nothing there any more.
+    pub fn go_to(&self, instance: &str) {
+        let mut inner = self.lock();
         for interface in [DECK_INTERFACE, NOW_PLAYING_SOURCE] {
-            self.shared.store.remove(&self.instance, interface);
+            let store = &self.shared.store;
+            if let Err(err) = store.copy(&inner.instance, instance, interface) {
+                tracing::error!(?err, interface, "the state of a deck did not go along");
+            }
         }
+        instance.clone_into(&mut inner.instance);
+        // The player publishes its level there from the first sound on.
+        self.publish_silence(&inner);
     }
 
     fn stop_pump(&self) {
@@ -997,21 +1014,20 @@ impl DeckControl {
             // A window has no setting for it yet.
             "sendMetadata": true,
         });
-        self.publish(DECK_INTERFACE, changes(&mut inner.published, state));
-        self.publish(
-            NOW_PLAYING_SOURCE,
-            changes(&mut inner.published_source, source),
-        );
+        let changes_of_state = changes(&mut inner.published, state);
+        self.publish(inner, DECK_INTERFACE, changes_of_state);
+        let changes_of_source = changes(&mut inner.published_source, source);
+        self.publish(inner, NOW_PLAYING_SOURCE, changes_of_source);
     }
 
-    fn publish(&self, interface: &str, changes: Map<String, Value>) {
+    fn publish(&self, inner: &Inner, interface: &str, changes: Map<String, Value>) {
         if changes.is_empty() {
             return;
         }
         if let Err(err) = self
             .shared
             .store
-            .publish(&self.instance, interface, changes)
+            .publish(&inner.instance, interface, changes)
         {
             tracing::error!(?err, interface, "the state of a deck was not published");
         }
@@ -1024,7 +1040,13 @@ impl DeckControl {
             return;
         }
         let position = Map::from_iter([("position".to_owned(), json!(seconds))]);
-        self.publish(DECK_INTERFACE, position);
+        self.publish(inner, DECK_INTERFACE, position);
+    }
+
+    fn publish_silence(&self, inner: &Inner) {
+        let silence = json!({"peak": [0.0, 0.0], "rms": [0.0, 0.0]});
+        let level = Map::from_iter([("level".to_owned(), silence)]);
+        self.publish(inner, DECK_INTERFACE, level);
     }
 
     fn emit(&self, inner: &Inner, event: &str, payload: Value) {
@@ -1034,7 +1056,7 @@ impl DeckControl {
         if let Err(err) = self
             .shared
             .store
-            .emit(&self.instance, DECK_INTERFACE, event, payload)
+            .emit(&inner.instance, DECK_INTERFACE, event, payload)
         {
             tracing::error!(?err, event, "a deck event was not sent");
         }

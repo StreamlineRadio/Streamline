@@ -58,6 +58,14 @@ async function renderWindow(
 		// The frame opens once the host knows of it.
 		for (let i = 0; i < 10; i++) await tick();
 	};
+	const goes = async () => {
+		const removed = { kind: 'removed', epoch: 1, seq: 1, instance: 'jingles-1' };
+		onmessage({
+			messages: [{ ...removed, interface: 'streamline:module@1' }],
+			live: []
+		} as unknown as StoreUpdate);
+		for (let i = 0; i < 10; i++) await tick();
+	};
 	await becomes(first);
 	const { container } = render(ModuleWindow, {
 		props: {
@@ -72,7 +80,7 @@ async function renderWindow(
 		context: new Map([[METER_CANVAS, new MeterCanvas()]])
 	});
 	for (let i = 0; i < 10; i++) await tick();
-	return { container, becomes };
+	return { container, becomes, goes };
 }
 
 const frame = () => screen.queryByTitle(MODULE_ID);
@@ -104,6 +112,18 @@ describe('ModuleWindow', () => {
 
 		expect(frame()).toBeInTheDocument();
 		expect(screen.getByText('Loading the module…')).toBe(loading);
+	});
+
+	it('keeps its page or its message when the module goes, as the window is there a little longer', async () => {
+		const { becomes, goes } = await renderWindow({ status: 'running', available: true });
+		const page = frame();
+		expect(page).toBeInTheDocument();
+		await goes();
+		expect(frame()).toBe(page);
+
+		await becomes(crashed);
+		await goes();
+		expect(screen.getByRole('status')).toHaveTextContent('This module crashed and has stopped.');
 	});
 
 	it('closes the page of a module that crashed, and loads it again when the user says so', async () => {

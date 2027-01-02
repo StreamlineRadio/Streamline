@@ -12,6 +12,7 @@
 	import { commands, type DeckError } from '../lib/bindings';
 	import DbMeter from '../lib/DbMeter.svelte';
 	import { FILE_DROP_INTERFACE, readDropped } from '../lib/file-drop';
+	import { orLast } from '../lib/last-state';
 	import { translate } from '../lib/messages';
 	import { addSongTarget, type DragPoint } from '../lib/song-drag';
 	import type { HostStore } from '../lib/store.svelte';
@@ -30,9 +31,9 @@
 	/** What the deck said in its window, each with the load that was in the deck when it came up. */
 	let messages: { close: () => void; loadId: number | null }[] = [];
 
-	const readDeck = () => readDeckState(store.state(deckId, DECK_INTERFACE));
-	const deck = $derived(readDeck());
-	const meterInstance = $derived(store.state(deckId, DECK_INTERFACE)?.meter);
+	const deckState = $derived.by(orLast(() => store.state(deckId, DECK_INTERFACE)));
+	const deck = $derived(readDeckState(deckState));
+	const meterInstance = $derived(deckState?.meter);
 	const deckMeter = $derived(
 		typeof meterInstance === 'string'
 			? store.state(meterInstance, 'streamline:meters@1')
@@ -67,7 +68,8 @@
 
 	function showMessage(toast: ModuleToast) {
 		// Read anew: `deck` only follows once the store has taken in all of its messages.
-		messages.push({ close: showToast(toast), loadId: readDeck()?.loadId ?? null });
+		const current = readDeckState(store.state(deckId, DECK_INTERFACE));
+		messages.push({ close: showToast(toast), loadId: current?.loadId ?? null });
 	}
 
 	onMount(() =>

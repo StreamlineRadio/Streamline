@@ -45,6 +45,7 @@
 		isTitleKnown = () => true,
 		closingNote,
 		isShown = () => true,
+		isReady = () => true,
 		modules = [],
 		snapWindows = true,
 		askBeforeClosing = true
@@ -67,6 +68,8 @@
 		closingNote?: (moduleWindow: ModuleInstance, isLast: boolean) => ClosingNote | undefined;
 		/** Whether a window is on screen. One that comes back has its place and size again. */
 		isShown?: (moduleWindow: ModuleInstance) => boolean;
+		/** Whether a window can show all of its module. Those of another layout wait for it a moment. */
+		isReady?: (moduleWindow: ModuleInstance) => boolean;
 		/** The modules the user can add a window of. */
 		modules?: AddableModule[];
 		snapWindows?: boolean;
@@ -74,7 +77,10 @@
 		askBeforeClosing?: boolean;
 	} = $props();
 
-	const model = new WindowModel((moduleWindow) => isShown(moduleWindow));
+	const model = new WindowModel(
+		(moduleWindow) => isShown(moduleWindow),
+		(moduleWindow) => isReady(moduleWindow)
+	);
 	const dialogLayer = new DialogLayer(model);
 	const windowToasts = new WindowToasts();
 	let meterHoles = $state.raw<MeterHoles>();
@@ -86,11 +92,25 @@
 	/** The windows that ask whether to close. */
 	const askingIn = new SvelteSet<string>();
 
+	/** By the id of the window. What a title goes by can be gone before the window is. */
+	const lastTitles: Record<string, string> = {};
+
+	function knownTitleOf(moduleWindow: ModuleInstance): string | undefined {
+		if (isTitleKnown(moduleWindow)) lastTitles[moduleWindow.id] = titleOf(moduleWindow);
+		return lastTitles[moduleWindow.id];
+	}
+
+	function rename(windowId: string, name: string) {
+		delete lastTitles[windowId];
+		model.rename(windowId, name);
+	}
+
 	/** The toasts and the dialogs of a window go with it, and so does the focus. */
 	const forgetWhenGone = (windowId: string) => () => () => {
 		windowToasts.forget(windowId);
 		settingsOpenIn.delete(windowId);
 		askingIn.delete(windowId);
+		delete lastTitles[windowId];
 		if (focusedId === windowId) focusedId = undefined;
 	};
 
@@ -327,7 +347,8 @@
 	{#each model.shown as moduleWindow (moduleWindow.id)}
 		{@const rect = model.rectOf(moduleWindow)}
 		{@const showToast = windowToasts.showIn(moduleWindow.id)}
-		{@const title = titleOf(moduleWindow)}
+		{@const knownTitle = knownTitleOf(moduleWindow)}
+		{@const title = knownTitle ?? titleOf(moduleWindow)}
 		{@const declared = declaredSettings(moduleWindow)}
 		{@const ownMeterHoles = meterHoles?.get(moduleWindow.id)}
 		{@const { minimized } = moduleWindow}
@@ -375,11 +396,11 @@
 				<div class="flex h-8 shrink-0 items-center bg-primary-800">
 					<WindowTitle
 						{title}
-						isKnown={isTitleKnown(moduleWindow)}
+						isKnown={knownTitle !== undefined}
 						name={moduleWindow.title}
 						moduleName={titleOf({ ...moduleWindow, title: '' })}
 						windowRect={rect}
-						onrename={(name) => model.rename(moduleWindow.id, name)}
+						onrename={(name) => rename(moduleWindow.id, name)}
 					/>
 					{#if hiddenProblems > 0}
 						<div class="shrink-0 pr-1">

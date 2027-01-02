@@ -163,6 +163,19 @@ describe('DeckWindow', () => {
 		expect(screen.getByText('Fixture')).toBeInTheDocument();
 	});
 
+	it('keeps showing the song when the deck goes, as the window is there a little longer', async () => {
+		render(DeckWindow, { deckId: 'deck-a', store: await connectedStore(), showToast });
+		hostSendsPosition(1.2);
+		await tick();
+
+		hostSends([sequenced({ kind: 'removed', instance: 'deck-a', interface: DECK })]);
+		await tick();
+
+		expect(screen.getByText('Fixture')).toBeInTheDocument();
+		expect(screen.getByTestId('deck-position')).toHaveTextContent('0:01.2');
+		expect(screen.getByTestId('deck-duration')).toHaveTextContent('0:03.0');
+	});
+
 	it('says that this deck could not start when the host says so of its window', async () => {
 		const store = await connectedStore([
 			{ instance: 'deck-a', interface: DECK, state: { startFailed: true } }

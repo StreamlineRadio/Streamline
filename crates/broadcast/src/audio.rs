@@ -113,6 +113,8 @@ pub struct EnginePlayer {
     /// The window that it is of. Its position and level go out under this instance of
     /// `streamline:deck@1`, and the routing of the layout has it by this id.
     pub(crate) instance: String,
+    /// The windows of the same deck in the other layouts. An encoder can have one of those as its input.
+    pub(crate) other_windows: Vec<String>,
     pub(crate) player: Arc<PlayerHandle>,
 }
 
@@ -120,6 +122,14 @@ impl EnginePlayer {
     /// Its instance in `streamline:meters@1`.
     pub fn meter(&self) -> String {
         meter_instance(self.node)
+    }
+
+    /// From the next `set_players` or `open_layout` on it is in the window `instance`, where it plays on
+    /// as it is. An encoder whose input is one of `other_windows`, which are the same deck in other
+    /// layouts, finds it there.
+    pub fn go_to(&mut self, instance: impl Into<String>, other_windows: Vec<String>) {
+        self.instance = instance.into();
+        self.other_windows = other_windows;
     }
 }
 
@@ -358,6 +368,7 @@ impl AudioEngine {
         EnginePlayer {
             node: self.next_stable_id(),
             instance: instance.into(),
+            other_windows: Vec::new(),
             player,
         }
     }
@@ -369,6 +380,17 @@ impl AudioEngine {
     /// players waits for it too.
     pub fn set_players(&self, players: Vec<EnginePlayer>, routing: &Routing) {
         let _changing = self.lock_changes();
+        let microphones = self.microphones.sources();
+        self.change(&players, &microphones, routing);
+    }
+
+    /// The same for the players of another layout. Every encoder whose input is a deck looks for the same
+    /// deck among them. Otherwise only one that starts or gets another input does.
+    pub fn open_layout(&self, players: Vec<EnginePlayer>, routing: &Routing) {
+        let _changing = self.lock_changes();
+        if let Some(parts) = self.lock().as_mut() {
+            parts.wiring.open_layout();
+        }
         let microphones = self.microphones.sources();
         self.change(&players, &microphones, routing);
     }
@@ -465,11 +487,16 @@ impl AudioEngine {
     ) -> Option<Unfinished<'a>> {
         let mut parts = self.lock();
         let parts = parts.as_mut()?;
-        let added = players.iter().filter(|it| !parts.wiring.has_player(it));
-        let added: Vec<_> = added
+        let arrived = players.iter();
+        let arrived = arrived.filter(|it| !parts.wiring.has_player_in_its_window(it));
+        let arrived: Vec<_> = arrived
             .map(|player| (player.node, self.player_publisher(player)))
             .collect();
-        lock_publishers(&parts.publishers).extend(added);
+        {
+            let mut publishers = lock_publishers(&parts.publishers);
+            publishers.retain(|(node, _)| arrived.iter().all(|(other, _)| other != node));
+            publishers.extend(arrived);
+        }
         let send = |graph| parts.engine.send_graph(graph);
         let next_stable_id = || self.next_stable_id();
         let wiring = &mut parts.wiring;
@@ -1633,6 +1660,30 @@ pub(crate) mod tests {
         let after_it_left = audio_engine.new_player("deck-a", silent_player());
 
         assert_eq!(after_it_left.meter(), "node-2");
+    }
+
+    #[test]
+    fn a_player_that_goes_to_another_window_publishes_there_and_no_longer_where_it_was() {
+        let host = host();
+        host.store
+            .register_interface(DECK_INTERFACE, streamline_plugin_api::interfaces::deck());
+        let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let song = song(directory.path(), "loud.wav", |_| [8_192; 2]);
+        let (_deck, mut player) = playing_player(&audio_engine, "deck-a", &song);
+        play(&audio_engine, &[&player]);
+        let state = |instance| snapshot_entry(&host.store, instance, DECK_INTERFACE);
+        let position = |instance| state(instance)["position"].as_f64();
+        wait_until("the position", || position("deck-a") > Some(0.1));
+
+        player.go_to("evening-a", vec!["deck-a".to_owned()]);
+        play(&audio_engine, &[&player]);
+        host.store.remove("deck-a", DECK_INTERFACE);
+
+        wait_until("the position there", || position("evening-a") > Some(0.3));
+        assert_eq!(state("evening-a")["level"]["peak"], json!([0.25, 0.25]));
+        assert_eq!(position("deck-a"), None);
+        assert_eq!(player.meter(), "node-1");
     }
 
     #[test]

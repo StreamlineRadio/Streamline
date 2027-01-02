@@ -15,8 +15,9 @@
 //! while the layout has no such window. A microphone goes by its window in the same way. The app can be
 //! without the Microphone module, and then a window of it opens no device.
 //!
-//! When another layout takes over, all that ran in the windows of the old one stops. While the app is on
-//! air or records, the user is asked first.
+//! When another layout takes over, the decks that it has too go along with their songs (see `decks`). All
+//! else that ran in the windows of the old one stops. While the app is on air or records, the user is
+//! asked first when a song would stop.
 
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
@@ -27,7 +28,7 @@ use streamline_broadcast::outputs::{OutputLayout, OutputSettings, OutputWindow};
 use streamline_core::dialogs::{Dialog, Dialogs};
 use streamline_core::layouts::{
     DECK_MODULE_ID, ENCODERS_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layout, LayoutError, Layouts,
-    MICROPHONE_MODULE_ID,
+    MICROPHONE_MODULE_ID, ModuleInstance,
 };
 use streamline_core::onair::OnAir;
 use streamline_core::quit::SHOWN_WITHIN;
@@ -128,35 +129,49 @@ impl ModuleSwitches {
         blocking(move || lifecycle.set_hidden(&module_id, hidden)).await
     }
 
-    /// Has this layout take over as the open one, unless it is that already. What plays fades out, and
-    /// the streams and recordings go on: an encoder whose input isn't in the new layout gets the master.
-    /// While there are any this asks first. False when the user kept the layout that is open, or when
-    /// nothing showed the question.
+    /// Has this layout take over as the open one, unless it is that already. The streams and recordings go
+    /// on, and so does a song on a deck that the new layout has too. Any other fades out. This asks first
+    /// when that is while the app is on air or records. An encoder whose input isn't in the new layout gets
+    /// the master. False when the user kept the layout that is open, or when nothing showed the question.
     pub async fn switch_layout<R: Runtime>(
         self: &Arc<Self>,
         app: AppHandle<R>,
         layout_id: String,
     ) -> Result<bool, LayoutError> {
-        let opened_id = layout_id.clone();
-        let switch = move |layouts: &Layouts| layouts.switch_to(&opened_id);
-        self.save_layout(app, &layout_id, true, switch).await
+        let _changing = self.changing.lock().await;
+        let (layouts, opened_id) = (self.layouts.clone(), layout_id.clone());
+        let opens = blocking(move || layouts.load(&opened_id)).await?;
+        let windows = opens.map(|layout| layout.instances).unwrap_or_default();
+        if !self.may_open(&layout_id, Some(&windows)).await {
+            return Ok(false);
+        }
+        let switch = move |layouts: &Layouts| layouts.switch_to(&layout_id);
+        self.save_and_follow(app, switch).await
     }
 
-    /// Does `save`, after which the layout with this id is the open one, or isn't. When it takes over
-    /// from another one or closes, this goes like `switch_layout`, and nothing is saved when the user
-    /// says no. The decks follow the layout that is open then. After a failed save that is the one from
-    /// before.
+    /// Does `save`, after which the layout with this id is the open one, with the windows `opens`, or
+    /// isn't. When it takes over from another one or closes, this goes like `switch_layout`, and nothing
+    /// is saved when the user says no.
     pub async fn save_layout<R: Runtime>(
         self: &Arc<Self>,
         app: AppHandle<R>,
         layout_id: &str,
-        is_open_then: bool,
+        opens: Option<Vec<ModuleInstance>>,
         save: impl FnOnce(&Layouts) -> Result<(), LayoutError> + Send + 'static,
     ) -> Result<bool, LayoutError> {
         let _changing = self.changing.lock().await;
-        if !self.may_open(layout_id, is_open_then).await {
+        if !self.may_open(layout_id, opens.as_deref()).await {
             return Ok(false);
         }
+        self.save_and_follow(app, save).await
+    }
+
+    /// The decks follow the layout that is open after `save`. When that fails it is the one from before.
+    async fn save_and_follow<R: Runtime>(
+        self: &Arc<Self>,
+        app: AppHandle<R>,
+        save: impl FnOnce(&Layouts) -> Result<(), LayoutError> + Send + 'static,
+    ) -> Result<bool, LayoutError> {
         let switches = Arc::clone(self);
         blocking(move || {
             let switch = || {
@@ -172,22 +187,21 @@ impl ModuleSwitches {
         .await
     }
 
-    async fn may_open(&self, layout_id: &str, is_open_then: bool) -> bool {
-        let Some(open) = self.layouts.active() else {
-            return true;
-        };
-        if is_open_then == (open.id == layout_id) {
+    /// Whether the layout with this id may take over with the windows `opens`, or close without any.
+    async fn may_open(&self, layout_id: &str, opens: Option<&[ModuleInstance]>) -> bool {
+        let is_open = self
+            .layouts
+            .active()
+            .is_some_and(|open| open.id == layout_id);
+        let decks = self.decks.as_ref().filter(|_| is_open != opens.is_some());
+        if !decks.is_some_and(|decks| decks.would_stop(opens.unwrap_or_default())) {
             return true;
         }
-        let (on_air, recording) = (self.on_air.is_on_air(), self.encoders.is_recording());
-        let message_key = match (on_air, recording, self.deck_plays()) {
-            (false, false, _) => return true,
-            (true, false, false) => "layout_switch_message",
-            (true, false, true) => "layout_switch_playing_message",
-            (false, true, false) => "layout_switch_recording_message",
-            (false, true, true) => "layout_switch_recording_playing_message",
-            (true, true, false) => "layout_switch_both_message",
-            (true, true, true) => "layout_switch_both_playing_message",
+        let message_key = match (self.on_air.is_on_air(), self.encoders.is_recording()) {
+            (false, false) => return true,
+            (true, false) => "layout_switch_message",
+            (false, true) => "layout_switch_recording_message",
+            (true, true) => "layout_switch_both_message",
         };
         let question = Dialog::new("layout_switch_title", message_key, CANCEL)
             .button(SWITCH, "layout_switch_confirm")
@@ -399,7 +413,7 @@ pub(crate) mod tests {
     use streamline_core::health::Health;
     use streamline_core::layouts::LIBRARY_MODULE_ID;
     #[cfg(debug_assertions)]
-    use streamline_core::layouts::{ModuleInstance, WindowPlace};
+    use streamline_core::layouts::WindowPlace;
     use streamline_core::routing;
     #[cfg(debug_assertions)]
     use streamline_core::routing::IN;
@@ -615,14 +629,23 @@ pub(crate) mod tests {
             invoke(&self.window, "layout_switch", args)
         }
 
-        /// The layout `main` that is open has the deck `deck-a`. This one has `deck-b`.
+        fn start_switch_to(&self, layout_id: &str) -> Switching {
+            let switches = Arc::clone(&self.app.state::<Arc<ModuleSwitches>>());
+            let (app, layout_id) = (self.app.handle().clone(), layout_id.to_owned());
+            tauri::async_runtime::spawn(async move { switches.switch_layout(app, layout_id).await })
+        }
+
+        /// The layout `main` that is open has the deck `deck-a`. This one has another one, `deck-b`.
         fn with_another_layout(self) -> Self {
-            let other = layout("other", &[("deck-b", "A")]);
-            let other = Layout {
+            self.with_layout("other", &[("deck-b", "B")])
+        }
+
+        fn with_layout(self, id: &str, deck_windows: &[(&str, &str)]) -> Self {
+            let closed = Layout {
                 is_active: false,
-                ..other
+                ..layout(id, deck_windows)
             };
-            self.decks.layouts.save(other).unwrap();
+            self.decks.layouts.save(closed).unwrap();
             self
         }
 
@@ -631,11 +654,7 @@ pub(crate) mod tests {
             self.decks.play_long_song("deck-a", "on");
             self.decks.hold_layout_fades();
             let leaving = self.decks.decks.deck("deck-a").unwrap();
-            let switches = Arc::clone(&self.app.state::<Arc<ModuleSwitches>>());
-            let app = self.app.handle().clone();
-            let switching = tauri::async_runtime::spawn(async move {
-                switches.switch_layout(app, "other".to_owned()).await
-            });
+            let switching = self.start_switch_to("other");
             self.wait_until("the fade", || self.decks_there().is_empty());
             assert_eq!(self.open_layout(), "other");
             HeldSwitch { switching, leaving }
@@ -726,8 +745,10 @@ pub(crate) mod tests {
         }
     }
 
+    type Switching = tauri::async_runtime::JoinHandle<Result<bool, LayoutError>>;
+
     struct HeldSwitch {
-        switching: tauri::async_runtime::JoinHandle<Result<bool, LayoutError>>,
+        switching: Switching,
         leaving: Arc<DeckControl>,
     }
 
@@ -834,7 +855,7 @@ pub(crate) mod tests {
         let (reply, question) = fixture.answer(switch, CANCEL);
 
         assert_eq!(reply, false);
-        assert_eq!(question["messageKey"], "layout_switch_playing_message");
+        assert_eq!(question["messageKey"], "layout_switch_message");
         assert_eq!(fixture.open_layout(), "main");
         assert!(fixture.decks.decks.is_playing());
         assert_eq!(fixture.decks_there(), ["deck-a"]);
@@ -845,9 +866,41 @@ pub(crate) mod tests {
         assert_eq!(fixture.open_layout(), "other");
         assert_eq!(fixture.decks_there(), ["deck-b"]);
         assert_eq!(fixture.deck_state(), Value::Null);
+        assert_eq!(fixture.switch_to("main"), true, "nothing plays");
+    }
 
-        let (_, question) = fixture.answer(|| fixture.switch_to("main"), SWITCH);
-        assert_eq!(question["messageKey"], "layout_switch_message", "all rests");
+    #[test]
+    fn on_air_and_while_recording_a_song_goes_along_without_a_question() {
+        let fixture = Fixture::new()
+            .with_layout("evening", &[("evening-b", "B"), ("evening-a", "A")])
+            .with_layout("night", &[("night-c", "C")]);
+        let folder = tempfile::tempdir().unwrap();
+        let encoders = &fixture.host.encoders;
+        encoders.start_recording(recording(folder.path())).unwrap();
+        fixture.wait_until("the file", || fixture.recording_state() == "live");
+        fixture.host.on_air.set("main", true);
+        fixture.decks.play_long_song("deck-a", "on");
+
+        assert_eq!(fixture.switch_to("evening"), true);
+
+        let song_on = |deck: &str| {
+            let state = fixture.decks.state(deck);
+            assert_eq!(state["isPlaying"], true);
+            state["currentSong"]["title"].clone()
+        };
+        assert_eq!(song_on("evening-a"), "on");
+        fixture.decks.play_long_song("evening-b", "off");
+        let (kept, question) = fixture.answer(|| fixture.switch_to("main"), CANCEL);
+        assert_eq!(kept, false, "B isn't there");
+        assert_eq!(question["messageKey"], "layout_switch_both_message");
+        fixture.decks.decks.deck("evening-b").unwrap().pause();
+        fixture.wait_until("the pause", || {
+            fixture.decks.state("evening-b")["isPlaying"] == false
+        });
+        assert_eq!(fixture.switch_to("main"), true, "what rests is no reason");
+        assert_eq!(song_on("deck-a"), "on");
+        let (kept, _) = fixture.answer(|| fixture.switch_to("night"), CANCEL);
+        assert_eq!(kept, false);
     }
 
     #[test]
@@ -863,14 +916,12 @@ pub(crate) mod tests {
         };
         encoders.start_recording(recording(folder.path())).unwrap();
         fixture.wait_until("the file", || fixture.recording_state() == "live");
+        fixture.decks.play_long_song("deck-a", "on");
 
         assert_eq!(asks(), "layout_switch_recording_message");
         on_air.set("main", true);
         assert_eq!(asks(), "layout_switch_both_message");
-        fixture.decks.play_long_song("deck-a", "on");
-        assert_eq!(asks(), "layout_switch_both_playing_message");
         on_air.set("main", false);
-        assert_eq!(asks(), "layout_switch_recording_playing_message");
         assert!(fixture.decks.decks.is_playing());
 
         let (reply, _) = fixture.answer(|| fixture.switch_to("other"), SWITCH);
@@ -889,6 +940,7 @@ pub(crate) mod tests {
 
         encoders.start_recording(recording(folder.path())).unwrap();
         encoders.stop("recording");
+        fixture.decks.play_long_song("deck-a", "on");
         assert_eq!(fixture.switch_to("other"), true);
 
         // The folder of the recording can't be made, as there is a file with that name.
@@ -897,6 +949,7 @@ pub(crate) mod tests {
         let recording = recording(&taken);
         encoders.start_recording(recording).unwrap();
         fixture.wait_until("the error", || fixture.recording_state() == "failed");
+        fixture.decks.play_long_song("deck-b", "on");
         assert_eq!(fixture.switch_to("main"), true);
     }
 
@@ -917,26 +970,35 @@ pub(crate) mod tests {
     #[test]
     fn a_save_asks_only_when_it_opens_another_layout_or_closes_the_open_one() {
         let fixture = Fixture::new().with_another_layout();
-        let save = |id: &str, deck: &str, is_active: bool| {
-            let mut layout = json!(layout(id, &[(deck, "A")]));
+        let save = |id: &str, deck: (&str, &str), is_active: bool| {
+            let mut layout = json!(layout(id, &[deck]));
             layout["isActive"] = json!(is_active);
             invoke(&fixture.window, "layout_save", json!({"layout": layout}))
         };
         fixture.host.on_air.set("main", true);
+        fixture.decks.play_long_song("deck-a", "on");
 
-        assert_eq!(save("main", "deck-a", true), true);
-        assert_eq!(save("other", "deck-b", false), true);
-        for (id, deck, is_active) in [("third", "deck-c", true), ("main", "deck-a", false)] {
+        assert_eq!(save("main", ("deck-a", "A"), true), true);
+        assert_eq!(save("other", ("deck-b", "B"), false), true);
+        for (id, deck, is_active) in [
+            ("third", ("deck-c", "C"), true),
+            ("main", ("deck-a", "A"), false),
+        ] {
             let (kept, _) = fixture.answer(|| save(id, deck, is_active), CANCEL);
             assert_eq!(kept, false);
             assert_eq!(fixture.open_layout(), "main");
         }
         assert_eq!(fixture.decks.layouts.list().unwrap().len(), 2);
 
-        let (saved, _) = fixture.answer(|| save("other", "deck-b", true), SWITCH);
+        // It gets the letter A, as it is the first deck without a title.
+        assert_eq!(save("third", ("deck-c", ""), true), true);
+        assert_eq!(fixture.open_layout(), "third");
+        assert_eq!(fixture.decks.state("deck-c")["isPlaying"], true);
+        let (saved, _) = fixture.answer(|| save("other", ("deck-b", "B"), true), SWITCH);
         assert_eq!(saved, true);
         assert_eq!(fixture.open_layout(), "other");
-        let (saved, _) = fixture.answer(|| save("other", "deck-b", false), SWITCH);
+        fixture.decks.play_long_song("deck-b", "on");
+        let (saved, _) = fixture.answer(|| save("other", ("deck-b", "B"), false), SWITCH);
         assert_eq!(saved, true);
         assert_eq!(fixture.decks.layouts.active(), None);
         assert!(fixture.decks_there().is_empty());
@@ -944,25 +1006,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn of_two_quick_switches_the_last_one_counts_and_each_has_a_question_of_its_own() {
+    fn of_two_quick_switches_the_last_one_counts() {
         let fixture = Fixture::new().with_another_layout();
         fixture.decks.play_long_song("deck-a", "on");
         fixture.host.on_air.set("main", true);
-        let switches = fixture.app.state::<Arc<ModuleSwitches>>();
-        let start = |layout_id: &str| {
-            let switches = Arc::clone(&switches);
-            let (app, layout_id) = (fixture.app.handle().clone(), layout_id.to_owned());
-            tauri::async_runtime::spawn(async move { switches.switch_layout(app, layout_id).await })
-        };
         let (store, dialogs) = (&fixture.host.store, &fixture.dialogs);
 
-        let first = start("other");
+        let first = fixture.start_switch_to("other");
         wait_for_question(store);
-        let second = start("main");
+        let second = fixture.start_switch_to("main");
         answer_question(store, dialogs, SWITCH);
         fixture.wait_until("the first switch", || fixture.open_layout() == "other");
         assert!(fixture.decks.decks.deck("deck-b").is_err(), "it fades out");
-        answer_question(store, dialogs, SWITCH);
         for switch in [first, second] {
             let switched = tauri::async_runtime::block_on(switch).unwrap();
             assert_eq!(switched, Ok(true));
@@ -971,6 +1026,46 @@ pub(crate) mod tests {
         assert_eq!(fixture.open_layout(), "main");
         assert_eq!(fixture.decks_there(), ["deck-a"]);
         assert!(!fixture.decks.decks.is_playing(), "the deck is a new one");
+    }
+
+    #[test]
+    fn a_song_is_on_the_deck_of_the_last_of_two_quick_switches_and_its_encoder_never_lost_it() {
+        let fixture = Fixture::new()
+            .with_layout("evening", &[("evening-a", "A")])
+            .with_layout("night", &[("night-b", "B"), ("night-a", "A")]);
+        let store = &fixture.host.store;
+        let mut source = fixture.stream("deck-a");
+        fixture.decks.play_long_song("deck-a", "on");
+
+        let switches = ["evening", "night"].map(|id| fixture.start_switch_to(id));
+        for switch in switches {
+            let switched = tauri::async_runtime::block_on(switch).unwrap();
+            assert_eq!(switched, Ok(true));
+        }
+
+        assert_eq!(fixture.open_layout(), "night");
+        let state = fixture.decks.state("night-a");
+        assert_eq!(state["currentSong"]["title"], "on");
+        assert_eq!(state["isPlaying"], true);
+        for left in ["deck-a", "evening-a"] {
+            assert!(fixture.decks.state(left).is_empty(), "{left}");
+        }
+        source.read(1_000);
+        let status = test_host::status(store, "main");
+        assert_eq!(status["input"]["node"], "deck-a");
+        assert_eq!(status["hasFallenBack"], false);
+        assert_eq!(
+            (&status["dropoutsPcm"], &status["dropoutsNet"]),
+            (&json!(0), &json!(0))
+        );
+        assert_eq!(test_host::open_toasts(store), json!([]));
+
+        // One that starts here has the deck that the user chose in the other layout too.
+        fixture.host.encoders.stop("main");
+        let _source = fixture.stream("deck-a");
+        let status = test_host::status(store, "main");
+        assert_eq!(status["input"]["node"], "deck-a");
+        assert_eq!(status["hasFallenBack"], false);
     }
 
     #[test]
@@ -1243,11 +1338,8 @@ pub(crate) mod tests {
             "module_off_cancel",
             "layout_switch_title",
             "layout_switch_message",
-            "layout_switch_playing_message",
             "layout_switch_recording_message",
-            "layout_switch_recording_playing_message",
             "layout_switch_both_message",
-            "layout_switch_both_playing_message",
             "layout_switch_confirm",
             "layout_switch_cancel",
         ];

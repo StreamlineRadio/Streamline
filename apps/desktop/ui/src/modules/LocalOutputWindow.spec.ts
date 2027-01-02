@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { StoreMessage } from '../lib/bindings';
 import { HostStore } from '../lib/store.svelte';
@@ -166,6 +167,21 @@ describe('LocalOutputWindow', () => {
 		renderWindow(await connectedStore([engine]));
 
 		expect(status().textContent!.trim()).toBe('');
+	});
+
+	it('keeps showing its device when the output goes, as the window is there a little longer', async () => {
+		renderWindow(await connectedStore());
+		await vi.waitFor(() => expect(select().options).toHaveLength(2));
+		outputChanges({ status: 'missing', volume: 0.5 });
+		const missing = 'Device missing. The stream keeps going.';
+		await vi.waitFor(() => expect(status()).toHaveTextContent(missing));
+
+		hostSends([sequenced({ kind: 'removed', instance: 'output-a', interface: OUTPUT })]);
+		await tick();
+
+		expect(select().selectedOptions[0]).toHaveTextContent('Speakers (missing)');
+		expect(status()).toHaveTextContent(missing);
+		expect(screen.getByTestId('local-output-volume')).toHaveTextContent('-6.0 dB');
 	});
 });
 

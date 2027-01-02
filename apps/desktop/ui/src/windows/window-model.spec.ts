@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SvelteSet } from 'svelte/reactivity';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { Layout, ModuleInstance } from '../lib/bindings';
 import type { Rect } from './geometry';
 import { WindowModel } from './window-model.svelte';
@@ -230,9 +231,14 @@ describe('WindowModel', () => {
 		});
 		const ids = (model: WindowModel) => model.windows.map(({ id }) => id);
 		/** The layout `main` is open with the window `a`, and `other` has the window `b`. */
-		const modelWithTwoLayouts = async () => {
+		const modelWithTwoLayouts = async (
+			isReady?: (moduleWindow: ModuleInstance) => boolean,
+			isShown = () => true
+		) => {
 			layoutList.mockResolvedValue([summary('main', true), summary('other', false)]);
-			const model = await modelWith(instance('a'));
+			layoutActive.mockResolvedValue(layoutOf(instance('a')));
+			const model = new WindowModel(isShown, isReady);
+			await model.load();
 			layoutActive.mockResolvedValue({ ...layoutOf(instance('b')), id: 'other' });
 			layoutList.mockResolvedValue([summary('main', false), summary('other', true)]);
 			return model;
@@ -253,6 +259,49 @@ describe('WindowModel', () => {
 			expect(ids(model)).toEqual(['b']);
 			expect(model.layouts.map(({ isActive }) => isActive)).toEqual([false, true]);
 		});
+
+		it('keeps the windows until the new ones are ready', async () => {
+			const ready = new SvelteSet<string>();
+			const model = await modelWithTwoLayouts((moduleWindow) => ready.has(moduleWindow.id));
+			layoutSwitch.mockResolvedValue(true);
+
+			const switching = model.switchLayout('other');
+			await vi.waitFor(() => expect(layoutActive).toHaveBeenCalledTimes(2));
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(ids(model)).toEqual(['a']);
+			expect(model.layouts[0].isActive).toBe(true);
+			ready.add('b');
+			await switching;
+
+			expect(ids(model)).toEqual(['b']);
+		});
+
+		it('has the new windows after a second when they never get ready', async () => {
+			const model = await modelWithTwoLayouts(() => false);
+			layoutSwitch.mockResolvedValue(true);
+			vi.useFakeTimers();
+			onTestFinished(() => void vi.useRealTimers());
+
+			const switching = model.switchLayout('other');
+			await vi.advanceTimersByTimeAsync(900);
+			expect(ids(model)).toEqual(['a']);
+			await vi.advanceTimersByTimeAsync(200);
+			await switching;
+
+			expect(ids(model)).toEqual(['b']);
+		});
+
+		it('does not wait for a window that is not on screen', async () => {
+			const model = await modelWithTwoLayouts(
+				() => false,
+				() => false
+			);
+			layoutSwitch.mockResolvedValue(true);
+
+			await model.switchLayout('other');
+
+			expect(ids(model)).toEqual(['b']);
+		}, 500);
 
 		it('keeps everything as it is when the user says no', async () => {
 			const model = await modelWithTwoLayouts();

@@ -10,6 +10,7 @@ import { dialogsArePlaced } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { readStats } from './health.ts';
 import { describeWithIcecast, mountIsLive } from './icecast.ts';
+import { canRunSoundServer, OUTPUT_NAME, SoundServer } from './sound-server.ts';
 import { moved, placements } from './status-bar.ts';
 import {
 	BYTES_PER_SECOND,
@@ -46,10 +47,10 @@ const LAYOUT_ITEM = '[data-testid="menu-view-layout"]';
 const layoutItem = (id: string) => `[data-testid="menu-view-layout-${id}"]`;
 const QUESTION = '[data-modal] [role="dialog"]';
 
-const instance = (id: string, moduleId: string, x: number, height: number) => ({
+const instance = (id: string, moduleId: string, x: number, height: number, title = id) => ({
 	id,
 	moduleId,
-	title: id,
+	title,
 	x,
 	y: 40,
 	width: 420,
@@ -70,6 +71,32 @@ const layout = (id: string, name: string, isActive: boolean, instances: object[]
 
 const rpc = (inspect: DevInspect, command: string, args: object) =>
 	inspect.call('rpc', { command, args });
+
+/** The names of the decks of two layouts. Decks with one name are the same deck. */
+interface DeckNames {
+	main: string;
+	evening: string;
+}
+
+const OTHER_DECKS: DeckNames = { main: 'deck-a', evening: 'deck-b' };
+const SAME_DECK: DeckNames = { main: 'A', evening: 'A' };
+
+/** What the decks showed in every state of the page, one after the other. */
+interface ShownDeck {
+	windowId: string;
+	/** Of an empty deck there is none. */
+	title: string | null;
+	seconds: number;
+}
+
+/** What a Local Output shows. A title that the app hides, because it doesn't know all of it, is empty. */
+interface ShownOutput {
+	windowId: string;
+	title: string;
+	device: string;
+	status: string;
+	hasVolume: boolean;
+}
 
 /** What the windows of `evening` show, in every state of the page that they were in. */
 interface Shown {
@@ -95,20 +122,31 @@ class Page {
 	}
 
 	/** `main` is the open one, with the deck `deck-a`. */
-	async addLayouts(names = { main: 'Main', evening: 'Evening' }): Promise<void> {
-		const { inspect, ui } = this.app;
+	async addLayouts(
+		names = { main: 'Main', evening: 'Evening' },
+		deckNames = OTHER_DECKS
+	): Promise<void> {
 		const evening = [
-			instance('deck-b', 'streamline.deck', 480, 208),
+			instance('deck-b', 'streamline.deck', 480, 208, deckNames.evening),
 			instance('output-b', 'streamline.local-output', 20, 168)
 		];
 		const main = [
-			instance('deck-a', 'streamline.deck', 20, 208),
+			instance('deck-a', 'streamline.deck', 20, 208, deckNames.main),
 			instance('encoders-a', 'streamline.encoders', 480, 260)
 		];
+		await this.saveLayouts(main, evening, names);
+	}
+
+	async saveLayouts(
+		main: ReturnType<typeof instance>[],
+		evening: ReturnType<typeof instance>[],
+		names = { main: 'Main', evening: 'Evening' }
+	): Promise<void> {
+		const { inspect, ui } = this.app;
 		await rpc(inspect, 'layout_save', { layout: layout('evening', names.evening, false, evening) });
 		await rpc(inspect, 'layout_save', { layout: layout('main', names.main, true, main) });
 		await ui.reload();
-		await waitUntil('the windows of main', () => this.shows('deck-a'), SHELL_TIMEOUT_MS);
+		await waitUntil('the windows of main', () => this.shows(main[0].id), SHELL_TIMEOUT_MS);
 		await ignoreFocusLossOfTheSystem(this.app);
 	}
 
@@ -152,6 +190,14 @@ class Page {
 	async waitForDeck(deckId: string, isPlaying: boolean): Promise<void> {
 		const field = { instance: deckId, interface: 'streamline:deck@1', field: 'isPlaying' };
 		await this.app.inspect.call('wait_for', { ...field, equals: isPlaying, timeoutMs: 10_000 });
+	}
+
+	/** Until the page has its title too. */
+	async waitForOutput(windowId: string, status: string): Promise<void> {
+		const field = { instance: windowId, interface: 'streamline:local-output@1', field: 'status' };
+		await this.app.inspect.call('wait_for', { ...field, equals: status, timeoutMs: 10_000 });
+		const isShown = `[data-window-id="${windowId}"] [data-title-text]:not([data-title-pending])`;
+		await waitUntil(`the title of ${windowId}`, () => this.isThere(isShown));
 	}
 
 	async openLayouts(): Promise<void> {
@@ -208,6 +254,64 @@ class Page {
 			window.shownInEvening = shown;
 			return null;`
 		);
+	}
+
+	/** From here on, every change of the page. */
+	recordDecks(): Promise<null> {
+		return this.run(
+			`const shown = [];
+			const record = () => {
+				for (const moduleWindow of document.querySelectorAll('[data-window-id^="deck-"]')) {
+					const text = (name) =>
+						moduleWindow.querySelector('[data-testid="deck-' + name + '"]')?.textContent.trim();
+					const [minutes, seconds] = (text('position') ?? '0:0').split(':').map(Number);
+					const title = text('title') ?? null;
+					const { windowId } = moduleWindow.dataset;
+					shown.push({ windowId, title, seconds: minutes * 60 + seconds });
+				}
+			};
+			new MutationObserver(record).observe(document.body, {
+				childList: true, characterData: true, subtree: true
+			});
+			window.shownDecks = shown;
+			return null;`
+		);
+	}
+
+	shownDecks(): Promise<ShownDeck[]> {
+		return this.run(`return window.shownDecks.splice(0);`);
+	}
+
+	/** From here on, every other thing that the Local Outputs show, one after the other. */
+	recordOutputs(): Promise<null> {
+		return this.run(
+			`const shown = [];
+			const record = () => {
+				for (const moduleWindow of document.querySelectorAll('[data-window-id^="output-"]')) {
+					const find = (selector) => moduleWindow.querySelector(selector);
+					const title = find('[data-title-text]');
+					const isPending = title.dataset.titlePending !== undefined;
+					const output = {
+						windowId: moduleWindow.dataset.windowId,
+						title: isPending ? '' : title.textContent.trim(),
+						device: find('select').selectedOptions[0]?.textContent.trim() ?? '',
+						status: find('[data-testid="local-output-status"]').textContent.trim(),
+						hasVolume: !find('input[type="range"]').disabled
+					};
+					if (JSON.stringify(output) !== JSON.stringify(shown.at(-1))) shown.push(output);
+				}
+			};
+			record();
+			new MutationObserver(record).observe(document.body, {
+				attributes: true, childList: true, characterData: true, subtree: true
+			});
+			window.shownOutputs = shown;
+			return null;`
+		);
+	}
+
+	shownOutputs(): Promise<ShownOutput[]> {
+		return this.run(`return window.shownOutputs;`);
 	}
 
 	shownInEvening(): Promise<Shown> {
@@ -288,21 +392,21 @@ const startWithLayouts = async (
 	}
 };
 
+/** Waits until the listener has heard more. Gives where that ends in the stream. */
+const hear = async ({ listener }: StreamingRun, seconds: number): Promise<number> => {
+	const bytes = listener.bytes + seconds * BYTES_PER_SECOND;
+	await waitUntil('the stream to go on', async () => listener.bytes >= bytes, 20_000);
+	assert.equal(listener.hasEnded, false, 'Icecast hung up on the listener');
+	return listener.bytes;
+};
+
+const lateBlocks = async ({ probe }: StreamingRun) =>
+	Number((await readStats(probe)).engine.lateBlocks);
+
 await describeWithIcecast('another layout on air', (icecast) => {
 	const mount = uniqueMount('layout');
 	let streamingRun: StreamingRun;
 	let page: Page;
-
-	/** Waits until the listener has heard more. Gives where that ends in the stream. */
-	const hear = async (seconds: number): Promise<number> => {
-		const { listener } = streamingRun;
-		const bytes = listener.bytes + seconds * BYTES_PER_SECOND;
-		await waitUntil('the stream to go on', async () => listener.bytes >= bytes, 20_000);
-		assert.equal(listener.hasEnded, false, 'Icecast hung up on the listener');
-		return listener.bytes;
-	};
-
-	const lateBlocks = async () => Number((await readStats(streamingRun.probe)).engine.lateBlocks);
 
 	before(
 		async () => {
@@ -331,7 +435,7 @@ await describeWithIcecast('another layout on air', (icecast) => {
 
 		await page.pick('evening');
 		const question = await page.waitForQuestion();
-		assert.match(question, /You are on air and a song is playing\. It fades out/);
+		assert.match(question, /You are on air\. A song is playing on a deck that the other layout/);
 		assert.match(question, /The stream goes on\./);
 		await waitUntil('the focus', async () => (await page.focusedText()) === 'Cancel');
 		await page.answer('Cancel');
@@ -348,8 +452,8 @@ await describeWithIcecast('another layout on air', (icecast) => {
 			await page.places(MENU_BAR),
 			await placements(page.app)
 		];
-		const lateBefore = await lateBlocks();
-		const start = await hear(2);
+		const lateBefore = await lateBlocks(streamingRun);
+		const start = await hear(streamingRun, 2);
 
 		await page.pick('evening');
 		await page.waitForQuestion();
@@ -371,8 +475,8 @@ await describeWithIcecast('another layout on air', (icecast) => {
 		assert.deepEqual(await page.places(MENU_BAR), menuBarBefore);
 		assert.deepEqual(moved(statusBarBefore, await placements(page.app)), []);
 		// What is heard now was rendered a while ago.
-		const end = await hear(3);
-		const lateInFade = (await lateBlocks()) - lateBefore;
+		const end = await hear(streamingRun, 3);
+		const lateInFade = (await lateBlocks(streamingRun)) - lateBefore;
 		const heardFade = measureFade(await decodePart(listener.heard, start, end));
 		test.diagnostic(JSON.stringify({ ...heardFade, lateInFade }));
 		assert.ok(heardFade.breaks.length <= lateInFade * BREAKS_PER_LATE_BLOCK);
@@ -380,10 +484,10 @@ await describeWithIcecast('another layout on air', (icecast) => {
 		assert.ok(heardFade.remainder < 0.001);
 
 		await page.playTone('deck-b');
-		await hear(2);
-		const [lateBeforeTone, from] = [await lateBlocks(), await hear(2)];
-		const to = await hear(2);
-		const lateInTone = (await lateBlocks()) - lateBeforeTone;
+		await hear(streamingRun, 2);
+		const [lateBeforeTone, from] = [await lateBlocks(streamingRun), await hear(streamingRun, 2)];
+		const to = await hear(streamingRun, 2);
+		const lateInTone = (await lateBlocks(streamingRun)) - lateBeforeTone;
 		const heardTone = measureTone(await decodePart(listener.heard, from, to));
 		test.diagnostic(JSON.stringify({ ...heardTone, lateInTone }));
 		// Some of these were late just before what is measured here: the count is of a longer time.
@@ -397,17 +501,121 @@ await describeWithIcecast('another layout on air', (icecast) => {
 		assert.equal(await mountIsLive(icecast, mount), true);
 	});
 
-	it('goes back with the same question, which names no song when none plays', async () => {
+	it('asks nothing when nothing plays', async () => {
 		await rpc(page.app.inspect, 'deck_pause', { deckId: 'deck-b' });
 		await page.waitForDeck('deck-b', false);
 
 		await page.pick('main');
-		const question = await page.waitForQuestion();
-		assert.match(question, /You are on air\. The decks of the other layout start empty/);
-		await page.answer('Switch');
 
 		await waitUntil('the windows of main', () => page.shows('deck-a'));
-		await hear(1);
+		await hear(streamingRun, 1);
+	});
+});
+
+await describeWithIcecast('a song on a deck that the other layout has too, on air', (icecast) => {
+	const mount = uniqueMount('goes-along');
+	let streamingRun: StreamingRun;
+	let page: Page;
+
+	before(
+		async () => {
+			streamingRun = await startStreaming(icecast, mount, async (app) => {
+				page = new Page(app);
+				await page.addLayouts(undefined, SAME_DECK);
+				await page.playTone('deck-a');
+			});
+		},
+		{ timeout: 120_000 }
+	);
+
+	after(async () => {
+		if (streamingRun) await stopStreaming(streamingRun);
+	});
+
+	/** The listener hears the whole tone over what `doSwitch` does, and the deck shows it all the time. */
+	const playsOnOver = async (report: (text: string) => void, doSwitch: () => Promise<unknown>) => {
+		const { listener, probe } = streamingRun;
+		await page.recordDecks();
+		const [lateBefore, start] = [await lateBlocks(streamingRun), await hear(streamingRun, 2)];
+		await doSwitch();
+		// What is heard now was rendered a while ago.
+		const end = await hear(streamingRun, 3);
+		const late = (await lateBlocks(streamingRun)) - lateBefore;
+		const heardTone = measureTone(await decodePart(listener.heard, start, end));
+		report(JSON.stringify({ ...heardTone, late }));
+		// Some of these were late just before what is measured here: the count is of a longer time.
+		assertOnlyLateBlocks(heardTone, late, 0);
+		const { health } = await readStats(probe);
+		assert.equal(health.encoderDropoutsPcm, 0);
+		assert.equal(health.encoderDropoutsNet, 0);
+
+		const shown = await page.shownDecks();
+		assert.deepEqual(new Set(shown.map(({ title }) => title)), new Set(['tone']));
+		const seconds = shown.map((deck) => deck.seconds);
+		assert.deepEqual(
+			seconds,
+			seconds.toSorted((a, b) => a - b),
+			'the position went back'
+		);
+		return shown;
+	};
+
+	it('plays on without a question, and the deck of the other layout has it from the start', async (test) => {
+		const shown = await playsOnOver(
+			(text) => test.diagnostic(text),
+			async () => {
+				await page.pick('evening');
+				await waitUntil('the windows of evening', () => page.shows('deck-b'));
+				assert.equal(await page.shows('deck-a'), false);
+			}
+		);
+
+		assert.deepEqual(new Set(shown.map(({ windowId }) => windowId)), new Set(['deck-a', 'deck-b']));
+		await page.waitForDeck('deck-b', true);
+	});
+
+	it('is on the deck of the last one after two quick switches', async (test) => {
+		await playsOnOver(
+			(text) => test.diagnostic(text),
+			async () => {
+				await page.pick('main');
+				await page.pick('evening');
+				await waitUntil('the last switch', async () => {
+					const open = await rpc(page.app.inspect, 'layout_active', {});
+					return isRecord(open) && open.id === 'evening' && (await page.shows('deck-b'));
+				});
+			}
+		);
+
+		assert.equal(await page.shows('deck-a'), false);
+		await page.waitForDeck('deck-b', true);
+	});
+
+	it('goes on in a stream that has the deck as its input', async (test) => {
+		const { inspect } = page.app;
+		const [saved] = (await rpc(inspect, 'encoder_list', {})) as Record<string, unknown>[];
+		const input = { node: 'deck-b', port: 'out' };
+		await rpc(inspect, 'encoder_save', { encoder: { ...saved, input } });
+		const encoder = { instance: 'main', interface: 'streamline:encoder@1' };
+		await inspect.call('wait_for', {
+			...encoder,
+			field: 'input',
+			equals: input,
+			timeoutMs: 10_000
+		});
+		await hear(streamingRun, 2);
+
+		await playsOnOver(
+			(text) => test.diagnostic(text),
+			async () => {
+				await page.pick('main');
+				await waitUntil('the windows of main', () => page.shows('deck-a'));
+			}
+		);
+
+		const hasFallenBack = { ...encoder, field: 'hasFallenBack', equals: false, timeoutMs: 1_000 };
+		await inspect.call('wait_for', hasFallenBack);
+		assert.equal(await mountIsLive(icecast, mount), true);
 	});
 });
 
@@ -423,6 +631,8 @@ describe('the layouts in a small window, in Dutch', () => {
 			const dutch = { LANGUAGE: 'nl', LC_ALL: 'nl_NL.UTF-8' };
 			page = await startWithLayouts(dutch, undefined, { main: 'Overdag', evening: LONG_NAME });
 			await page.app.inspect.call('set_on_air', { encoderId: 'main', onAir: true });
+			await page.playTone('deck-a');
+			await page.waitUntilSteady();
 		},
 		{ timeout: 120_000 }
 	);
@@ -476,19 +686,14 @@ describe('the layouts in a small window, in Dutch', () => {
 
 	for (const size of [SMALL_WINDOW, NORMAL_WINDOW]) {
 		it(`fit in ${size.width}x${size.height}, and so does the question`, async () => {
-			await fits(size, /Er wordt uitgezonden\. De decks van de andere indeling/);
+			await fits(size, /Er wordt uitgezonden\. Er speelt een nummer op een deck dat/);
 		});
 	}
 
-	it('fit with the longest question too, on air and recording with a song', async () => {
-		await page.playTone('deck-a');
-		await page.waitUntilSteady();
+	it('fit with the longest question too, on air and recording', async () => {
 		await page.record();
 		for (const size of [SMALL_WINDOW, NORMAL_WINDOW]) {
-			await fits(
-				size,
-				/Er wordt uitgezonden en opgenomen, en er speelt een nummer\. Dat fadet uit/
-			);
+			await fits(size, /Er wordt uitgezonden en opgenomen\. Er speelt een nummer op een deck dat/);
 		}
 	});
 });
@@ -498,6 +703,7 @@ describe('another layout while only a recording runs', () => {
 
 	before(async () => {
 		page = await startWithLayouts();
+		await page.playTone('deck-a');
 		await page.record();
 	});
 
@@ -508,7 +714,7 @@ describe('another layout while only a recording runs', () => {
 	it('asks first, and the recording goes on in its file', async () => {
 		await page.pick('evening');
 		const question = await page.waitForQuestion();
-		assert.match(question, /You are recording\. The decks of the other layout start empty/);
+		assert.match(question, /You are recording\. A song is playing on a deck that the other layout/);
 		assert.match(question, /The recording goes on\./);
 		await waitUntil('the focus', async () => (await page.focusedText()) === 'Cancel');
 		await page.answer('Switch');
@@ -523,6 +729,7 @@ describe('another layout while only a recording runs', () => {
 	});
 
 	it('asks nothing once the recording stopped', async () => {
+		await page.playTone('deck-b');
 		await rpc(page.app.inspect, 'encoder_stop', { encoderId: 'recording' });
 
 		await page.pick('main');
@@ -556,6 +763,95 @@ describe('another layout off air', () => {
 		for (const text of after.texts) assert.doesNotMatch(text, /No audio engine/);
 		assert.ok(after.texts.length > before.texts.length, 'the output is known now');
 		assert.equal(after.places.length, 1, after.places.join('\n'));
+	});
+});
+
+/** Without a name of its own, so its title says on which device it plays. */
+const unnamedOutput = (id: string, deviceId?: string) => ({
+	...instance(id, 'streamline.local-output', 20, 168, ''),
+	settingsJson: JSON.stringify({ deviceId })
+});
+
+const hasSoundServer = await canRunSoundServer();
+
+describe('the Local Output of another layout', () => {
+	/** All that the outputs showed from before the switch until after it. */
+	const shownOver = async (
+		environment: Record<string, string>,
+		status: string,
+		deviceOfEvening?: string
+	) => {
+		const page = await startWithLayouts(environment);
+		try {
+			await page.saveLayouts(
+				[unnamedOutput('output-a')],
+				[unnamedOutput('output-b', deviceOfEvening)]
+			);
+			await page.waitForOutput('output-a', status);
+			await page.recordOutputs();
+
+			await page.pick('evening');
+			await waitUntil('the windows of evening', () => page.shows('output-b'));
+			await page.waitForOutput('output-b', status);
+
+			return await page.shownOutputs();
+		} finally {
+			await page.app.stop();
+		}
+	};
+
+	it('says that it has no device from the start, and the one before it does until it goes', async () => {
+		const withoutDevice = {
+			title: 'Local Output: no device',
+			device: 'No output device',
+			status: 'No output device. The stream keeps going.',
+			hasVolume: true
+		};
+		assert.deepEqual(await shownOver({}, 'none'), [
+			{ windowId: 'output-a', ...withoutDevice },
+			{ windowId: 'output-b', ...withoutDevice }
+		]);
+	});
+
+	describe('on a device', { skip: !hasSoundServer }, () => {
+		const HEADPHONES = 'streamline-e2e-headphones';
+		let soundServer: SoundServer;
+
+		before(async () => {
+			soundServer = await SoundServer.start();
+			await soundServer.addOutput(HEADPHONES);
+		});
+
+		after(async () => {
+			await soundServer?.stop();
+		});
+
+		const speakers = {
+			title: `Local Output: ${OUTPUT_NAME}`,
+			device: `${OUTPUT_NAME} (default)`,
+			status: '',
+			hasVolume: true
+		};
+		const headphones = {
+			...speakers,
+			title: `Local Output: ${HEADPHONES}`,
+			device: HEADPHONES
+		};
+
+		it('shows the same one all the time when both play on it', async () => {
+			assert.deepEqual(await shownOver(soundServer.appEnvironment, 'open'), [
+				{ windowId: 'output-a', ...speakers },
+				{ windowId: 'output-b', ...speakers }
+			]);
+		});
+
+		it('shows its own one from the start when that opens for it', async () => {
+			const shown = await shownOver(soundServer.appEnvironment, 'open', `pipewire:${HEADPHONES}`);
+			assert.deepEqual(shown, [
+				{ windowId: 'output-a', ...speakers },
+				{ windowId: 'output-b', ...headphones }
+			]);
+		});
 	});
 });
 

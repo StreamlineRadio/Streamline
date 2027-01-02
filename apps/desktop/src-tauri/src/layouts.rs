@@ -9,6 +9,7 @@ use specta::Type;
 use specta_typescript::Number;
 use streamline_core::layouts::{
     InstancePatch, Layout, LayoutError, LayoutSummary, Layouts, ModuleInstance, WindowPlace,
+    letter_decks,
 };
 use streamline_core::routing::Routing;
 use streamline_core::window_defaults::{WindowDefaults, WindowDefaultsError};
@@ -92,14 +93,20 @@ pub async fn layout_save<R: Runtime>(
     switches: State<'_, Arc<ModuleSwitches>>,
     layout: LayoutToSave,
 ) -> Result<bool, LayoutError> {
-    let (layout_id, is_active) = (layout.id.clone(), layout.is_active);
+    let layout_id = layout.id.clone();
+    let opens = layout.is_active.then(|| {
+        let mut windows = layout.instances.clone();
+        letter_decks(&mut windows);
+        windows
+    });
     let save = move |layouts: &Layouts| layout.save(layouts);
-    switches.save_layout(app, &layout_id, is_active, save).await
+    switches.save_layout(app, &layout_id, opens, save).await
 }
 
-/// Has another layout take over as the active one. What plays fades out first, which takes a second, and
-/// what the new layout has runs by the time that this answers. While the app is on air or records the
-/// user is asked first: `false` when he kept the layout that is open.
+/// Has another layout take over as the active one. The decks that it has too go along with their songs.
+/// What plays on another deck fades out first, which takes a second, and what the new layout has runs by
+/// the time that this answers. While the app is on air or records the user is asked before a song fades
+/// out: `false` when he kept the layout that is open.
 #[tauri::command]
 pub async fn layout_switch<R: Runtime>(
     app: AppHandle<R>,

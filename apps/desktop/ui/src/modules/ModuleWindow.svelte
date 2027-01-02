@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import { commands, type ModuleState, type StopReason } from '../lib/bindings';
 	import { inLanguageOfApp } from '../lib/in-language';
+	import { orLast } from '../lib/last-state';
 	import type { HostStore } from '../lib/store.svelte';
 	import { m } from '../paraglide/messages.js';
 	import type { PageSettings } from '../windows/window-settings';
@@ -42,8 +43,8 @@
 		untrack(() => windowId),
 		getWindowDialogs()
 	);
-	const moduleState = $derived(
-		store.state(windowId, 'streamline:module@1') as ModuleState | undefined
+	const moduleState = $derived.by(
+		orLast(() => store.state(windowId, 'streamline:module@1') as ModuleState | undefined)
 	);
 	const name = $derived(moduleState?.name && inLanguageOfApp(moduleState.name));
 

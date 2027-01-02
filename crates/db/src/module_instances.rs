@@ -63,14 +63,20 @@ pub fn module_of(conn: &Connection, instance_id: &str) -> Result<Option<String>,
         .optional()?)
 }
 
-/// The layout and the settings of every instance of a module, in all layouts.
-pub fn settings_of(conn: &Connection, module_id: &str) -> Result<Vec<(String, String)>, Error> {
-    let mut statement =
-        conn.prepare("SELECT layout_id, settings_json FROM module_instances WHERE module_id = ?1")?;
-    let settings = statement
-        .query_map([module_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+/// Every instance of a module with its layout. Those of one layout come after each other, in the order
+/// they were saved.
+pub fn of_module(
+    conn: &Connection,
+    module_id: &str,
+) -> Result<Vec<(String, ModuleInstance)>, Error> {
+    let mut statement = conn
+        .prepare("SELECT * FROM module_instances WHERE module_id = ?1 ORDER BY layout_id, rowid")?;
+    let instances = statement
+        .query_map([module_id], |row| {
+            Ok((row.get("layout_id")?, from_row(row)?))
+        })?
         .collect::<Result<_, _>>()?;
-    Ok(settings)
+    Ok(instances)
 }
 
 /// Replaces every instance of a layout with `instances`. Run it inside a transaction, as
@@ -238,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_of_a_module_come_from_every_layout() {
+    fn the_instances_of_a_module_come_from_every_layout() {
         let (_dir, conn) = test_db();
         for (layout_id, instance_id) in [("main", "deck-a"), ("other", "deck-b")] {
             save_layout(&conn, layout_id);
@@ -246,12 +252,12 @@ mod tests {
             replace(&conn, layout_id, &[instance(instance_id, "deck"), library]).unwrap();
         }
 
-        let gain = r#"{"gain":1}"#;
         assert_eq!(
-            settings_of(&conn, "deck").unwrap(),
-            [("main", gain), ("other", gain)].map(|(id, json)| (id.to_owned(), json.to_owned()))
+            of_module(&conn, "deck").unwrap(),
+            [("main", "deck-a"), ("other", "deck-b")]
+                .map(|(layout_id, id)| (layout_id.to_owned(), instance(id, "deck")))
         );
-        assert_eq!(settings_of(&conn, "encoder").unwrap(), []);
+        assert_eq!(of_module(&conn, "encoder").unwrap(), []);
     }
 
     #[test]

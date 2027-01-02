@@ -5606,6 +5606,7 @@ dependencies = [
  "rand",
  "rusqlite",
  "serde_json",
+ "streamline-audio",
  "streamline-core",
  "streamline-db",
  "streamline-media",

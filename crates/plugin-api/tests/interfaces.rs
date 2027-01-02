@@ -76,6 +76,12 @@ fn a_deck_has_these_commands_with_these_types() {
         ("seek", "(seconds: f64) -> result<_, call-error>;"),
         ("set-volume", "(volume: f64) -> result<_, call-error>;"),
         ("fade-out", "(duration-ms: u32) -> result<_, call-error>;"),
+        ("play-at", "(frame: u64) -> result<u64, call-error>;"),
+        (
+            "stop-at",
+            "(frame: u64, fade-ms: u32) -> result<u64, call-error>;",
+        ),
+        ("cancel-plan", "(plan: u64) -> result<bool, call-error>;"),
     ];
 
     assert_commands(DECK_WIT, &interfaces::deck(), commands);
@@ -280,6 +286,7 @@ fn the_state_and_the_events_have_these_types() {
                 "volume: f64,",
                 "accepts-from-queue: bool,",
                 "last-started-at: option<u64>,",
+                "ends-at: option<u64>,",
                 "load-id: option<u64>,",
                 "loading-file: option<string>,",
                 "meter: string,",

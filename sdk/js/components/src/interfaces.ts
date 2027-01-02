@@ -55,6 +55,31 @@ export interface DeckCommands {
 	setVolume(payload: { volume: number }): null;
 	/** Fades the song that plays to silence over 1 to 60,000 ms, and then takes it out. */
 	fadeOut(payload: { durationMs: number }): null;
+	/**
+	 * Plans that the song plays from exactly this frame of the engine on, in the count of
+	 * `streamline:host/engine`. A frame that is over is late: the song plays from the next block on. A
+	 * song that is still loading at its frame plays once it is ready. Gives the id of the plan.
+	 *
+	 * A plan is of the module that made it and goes when that module stops, crashes or is turned off. What
+	 * starts the song before its frame, such as `play`, takes the plan back. It stays over `pause`, `stop`
+	 * and `eject`, and then plays the song that the deck has in that frame.
+	 *
+	 * Fails with `noSong` when the deck is empty and no song is on its way, and with `tooFarAhead` for a
+	 * frame that is more than 24 hours away. A module can have 16 plans, and the engine has places for 64.
+	 * Any more are `busy`.
+	 */
+	playAt(payload: { frame: number }): number;
+	/**
+	 * Plans that the song fades to silence over 0 to 60,000 ms from exactly this frame on. Without a fade
+	 * the song is cut off right before the frame. The deck is empty after that, as after `fadeOut`. Does
+	 * nothing in a frame in which the song doesn't play. The rest is as for `playAt`.
+	 */
+	stopAt(payload: { frame: number; fadeMs: number }): number;
+	/**
+	 * Takes a plan back. Gives `true` when it will never run, and `false` when its frame has come or when
+	 * the module has no such plan on this deck.
+	 */
+	cancelPlan(payload: { plan: number }): boolean;
 }
 
 /** Every field is there from the start, except in a deck that couldn't start. */
@@ -75,6 +100,13 @@ export interface DeckState {
 	acceptsFromQueue: boolean;
 	/** When the deck last started to play, in milliseconds since 1970. */
 	lastStartedAt: number | null;
+	/**
+	 * The frame of the engine that the song is over at when it plays on: the first one without it, at
+	 * its own end or at that of its fade-out. It is exact, for a `playAt` that follows without a gap.
+	 * It is known from about 10 seconds before the end and during a fade-out. Nothing before that, and
+	 * while the song doesn't play.
+	 */
+	endsAt: number | null;
 	/** The load that brought the song that is in the deck. */
 	loadId: number | null;
 	/** The name of the file that is loading now. */

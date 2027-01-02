@@ -37,6 +37,11 @@ export function mount(element: HTMLElement, hostApi: HostApi): void {
 			hostApi.rpc(deck, interfaceName, command, payload),
 		seekInOrder: (deck: string, places: number[]) =>
 			Promise.all(places.map((seconds) => hostApi.rpc(deck, DECK_INTERFACE, 'seek', { seconds }))),
+		/** Has the deck play this many frames from now, and gives the frame that it does so in. */
+		playIn: async (deck: string, frames: number) => {
+			const frame = (await hostApi.engine.now()) + frames;
+			return { frame, plan: await hostApi.rpc(deck, DECK_INTERFACE, 'playAt', { frame }) };
+		},
 		showCover: (songId: string) => showCover(hostApi, songId),
 		showToast: (toast: Parameters<HostApi['showToast']>[0]) => {
 			closeToasts.push(hostApi.showToast(toast));

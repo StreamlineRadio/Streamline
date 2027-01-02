@@ -5,6 +5,7 @@
 //! reasons a command can fail.
 
 pub use crate::bindings::streamline::deck::client::{
-    eject, fade_out, load, load_if_idle, pause, play, seek, set_volume, stop,
+    cancel_plan, eject, fade_out, load, load_if_idle, pause, play, play_at, seek, set_volume, stop,
+    stop_at,
 };
 pub use crate::interfaces::deck::*;

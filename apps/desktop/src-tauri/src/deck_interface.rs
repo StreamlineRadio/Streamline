@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,7 +21,7 @@ use crate::deck::{
     DeckControl, DeckError, MAX_SONG_ID_LENGTH, blocking, checked_volume, fade_length,
     seek_position,
 };
-use crate::decks::Decks;
+use crate::plans::PlanError;
 
 /// The most loads of a module that are on their way to a deck.
 const MAX_LOADS: usize = 16;
@@ -45,6 +46,9 @@ enum DeckCommand {
     Seek { seconds: f64 },
     SetVolume { volume: f64 },
     FadeOut { duration_ms: u32 },
+    PlayAt { frame: u64 },
+    StopAt { frame: u64, fade_ms: u32 },
+    CancelPlan { plan: u64 },
 }
 
 /// The loads of modules, from the command until the deck is done with them.
@@ -123,20 +127,27 @@ async fn turn(own: LoadsOfModule, of_all: LoadsOfModule) -> impl Send {
     (own_turn, of_all.lookup.lock_owned().await)
 }
 
-/// Lets modules control the decks. While the Deck is off there are none, and every command answers
-/// `unavailable`.
-pub fn provide(modules: &Modules, decks: Arc<Decks>) {
+/// Lets modules control the decks, which `deck` gives by their id. While the Deck is off there are
+/// none, and every command answers `unavailable`.
+pub fn provide(
+    modules: &Modules,
+    deck: impl Fn(&str) -> Result<Arc<DeckControl>, DeckError> + Send + Sync + 'static,
+) {
     let loads = Loads::new();
     modules.do_commands_of(interfaces::DECK, move |command| {
-        start(&decks, &loads, command).unwrap_or_else(|refusal| Box::pin(async { Err(refusal) }))
+        start(&deck, &loads, command).unwrap_or_else(|refusal| Box::pin(async { Err(refusal) }))
     });
 }
 
-fn start(decks: &Decks, loads: &Loads, command: AppCommand<'_>) -> Result<AppAnswer, CommandError> {
+fn start(
+    deck: impl Fn(&str) -> Result<Arc<DeckControl>, DeckError>,
+    loads: &Loads,
+    command: AppCommand<'_>,
+) -> Result<AppAnswer, CommandError> {
     let deck_id = command.instance;
     let sender = command.sender;
     let command = read(command.name, command.arguments)?;
-    let deck = decks.deck(deck_id).map_err(refusal)?;
+    let deck = deck(deck_id).map_err(refusal)?;
     match command {
         DeckCommand::Load { song } => return load(&deck, loads, sender, song, false),
         DeckCommand::LoadIfIdle { song } => return load(&deck, loads, sender, song, true),
@@ -150,6 +161,21 @@ fn start(decks: &Decks, loads: &Loads, command: AppCommand<'_>) -> Result<AppAns
         }
         DeckCommand::FadeOut { duration_ms } => {
             deck.fade_out(fade_length(duration_ms).map_err(refusal)?)
+        }
+        DeckCommand::PlayAt { frame } => {
+            let plan = deck.play_at(frame, sender).map_err(plan_refusal)?;
+            return Ok(answer(json!(plan)));
+        }
+        DeckCommand::StopAt { frame, fade_ms } => {
+            let fade = match fade_ms {
+                0 => Duration::ZERO,
+                fade_ms => fade_length(fade_ms).map_err(refusal)?,
+            };
+            let plan = deck.stop_at(frame, fade, sender).map_err(plan_refusal)?;
+            return Ok(answer(json!(plan)));
+        }
+        DeckCommand::CancelPlan { plan } => {
+            return Ok(answer(json!(deck.cancel_plan(plan, &sender))));
         }
     }
     Ok(answer(Value::Null))
@@ -222,13 +248,25 @@ fn refusal(error: DeckError) -> CommandError {
     CommandError::Failed { reason }
 }
 
+fn plan_refusal(error: PlanError) -> CommandError {
+    let reason = match error {
+        PlanError::Unavailable => return CommandError::Unavailable,
+        PlanError::Busy => return CommandError::Busy,
+        PlanError::NoSong => "noSong",
+        PlanError::TooFarAhead => "tooFarAhead",
+    };
+    CommandError::Failed {
+        reason: reason.to_owned(),
+    }
+}
+
 #[cfg(test)]
-mod tests {
-    use std::time::{Duration, Instant};
+pub(crate) mod tests {
+    use std::time::Instant;
 
     use serde_json::Map;
     use streamline_audio::playhead::DECK_INTERFACE;
-    use streamline_core::store::{InterfaceSchema, StoreMessage};
+    use streamline_core::store::{InterfaceSchema, Store, StoreMessage};
     use streamline_plugin_api::Manifest;
     use streamline_plugin_api::interfaces::{MASTER, MASTER_INSTANCE, NOW_PLAYING_SOURCE};
     use streamline_plugin_host::{Limits, ModuleRuntime, test_hooks};
@@ -238,7 +276,7 @@ mod tests {
     use super::*;
     use crate::decks::tests::{Rig, read_with_the_sdk};
 
-    const REMOTE: &str = "test:remote@1";
+    pub(crate) const REMOTE: &str = "test:remote@1";
     const BACKGROUND: &str = "test:background@1";
     const WAIT: Duration = Duration::from_secs(10);
     /// The instance of the test plugin.
@@ -252,35 +290,83 @@ mod tests {
         runtime: ModuleRuntime,
     }
 
+    /// Modules with the interfaces of the app and those of the test plugin.
+    pub(crate) fn modules_with_a_remote(store: &Arc<Store>) -> Arc<Modules> {
+        let own_commands = [
+            "load",
+            "loadIfIdle",
+            "play",
+            "pause",
+            "stop",
+            "eject",
+            "seek",
+            "setVolume",
+            "fadeOut",
+            "playAt",
+            "stopAt",
+            "cancelPlan",
+            "now",
+            "follow",
+            "shown",
+            "events",
+            "crash",
+        ];
+        let remote = own_commands
+            .into_iter()
+            .fold(InterfaceSchema::new(), InterfaceSchema::command);
+        let act = InterfaceSchema::new().command("act");
+        let interfaces = interfaces::all().into_iter().chain([
+            (REMOTE.parse().unwrap(), remote),
+            (BACKGROUND.parse().unwrap(), act),
+        ]);
+        Arc::new(Modules::new(Arc::clone(store), interfaces))
+    }
+
+    /// Starts an instance of the test plugin, which controls decks.
+    pub(crate) async fn start_remote(
+        modules: &Arc<Modules>,
+        runtime: &ModuleRuntime,
+        module_id: &str,
+        instance_id: &str,
+    ) {
+        let manifest = Manifest::parse(&format!(
+            r#"
+            id = "{module_id}"
+            name = "Remote"
+            version = "1.0.0"
+            author = "Example"
+            hostApi = "^1.0.0"
+            kind = "window"
+            implements = ["{REMOTE}"]
+            [[requires]]
+            interface = "{DECK_INTERFACE}"
+            access = "control"
+            [[requires]]
+            interface = "{NOW_PLAYING_SOURCE}"
+            access = "read"
+            [[requires]]
+            interface = "{MASTER}"
+            access = "read"
+            [ui]
+            defaultSize = {{ width = 300, height = 200 }}
+            "#
+        ))
+        .unwrap();
+        let module = modules.load(runtime, &manifest, &[], REMOTE_WASM, |_| Ok(()));
+        let module = module.await.unwrap();
+        let started = modules.start(runtime, instance_id, &module);
+        started.await.unwrap();
+    }
+
     impl Studio {
         fn new() -> Self {
             let rig = Rig::new();
             rig.save(&[("deck-a", "A"), ("deck-b", "B")]).unwrap();
-            let own_commands = [
-                "load",
-                "loadIfIdle",
-                "play",
-                "pause",
-                "stop",
-                "eject",
-                "seek",
-                "setVolume",
-                "fadeOut",
-                "follow",
-                "shown",
-                "events",
-                "crash",
-            ];
-            let remote = own_commands
-                .into_iter()
-                .fold(InterfaceSchema::new(), InterfaceSchema::command);
-            let act = InterfaceSchema::new().command("act");
-            let interfaces = interfaces::all().into_iter().chain([
-                (REMOTE.parse().unwrap(), remote),
-                (BACKGROUND.parse().unwrap(), act),
-            ]);
-            let modules = Arc::new(Modules::new(Arc::clone(&rig.store), interfaces));
-            provide(&modules, Arc::clone(&rig.decks));
+            let modules = modules_with_a_remote(&rig.store);
+            let decks = Arc::clone(&rig.decks);
+            provide(&modules, move |deck_id| decks.deck(deck_id));
+            let scheduler = rig.scheduler();
+            modules.set_engine_clock(move || scheduler.next_frame());
             let studio = Self {
                 rig,
                 modules,
@@ -295,37 +381,8 @@ mod tests {
         }
 
         fn start_plugin(&self, module_id: &str, instance_id: &str) {
-            let manifest = Manifest::parse(&format!(
-                r#"
-                id = "{module_id}"
-                name = "Remote"
-                version = "1.0.0"
-                author = "Example"
-                hostApi = "^1.0.0"
-                kind = "window"
-                implements = ["{REMOTE}"]
-                [[requires]]
-                interface = "{DECK_INTERFACE}"
-                access = "control"
-                [[requires]]
-                interface = "{NOW_PLAYING_SOURCE}"
-                access = "read"
-                [[requires]]
-                interface = "{MASTER}"
-                access = "read"
-                [ui]
-                defaultSize = {{ width = 300, height = 200 }}
-                "#
-            ))
-            .unwrap();
-            self.rig.runtime.block_on(async {
-                let module = self
-                    .modules
-                    .load(&self.runtime, &manifest, &[], REMOTE_WASM, |_| Ok(()));
-                let module = module.await.unwrap();
-                let started = self.modules.start(&self.runtime, instance_id, &module);
-                started.await.unwrap();
-            });
+            let started = start_remote(&self.modules, &self.runtime, module_id, instance_id);
+            self.rig.runtime.block_on(started);
         }
 
         /// Has the logic of the plugin do something.
@@ -553,6 +610,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
+        let next_frame = || studio.modules.engine_now().unwrap();
         let deck_command = |command: &str| {
             let arguments = match command {
                 "load" | "loadIfIdle" => json!({"song": song}),
@@ -560,6 +618,12 @@ mod tests {
                 "seek" => json!({"seconds": 5}),
                 "setVolume" => json!({"volume": 0.5}),
                 "fadeOut" => json!({"durationMs": 20}),
+                "playAt" => json!({"frame": next_frame()}),
+                "stopAt" => json!({"frame": next_frame() + 1_000, "fadeMs": 20}),
+                "cancelPlan" => {
+                    let plan = json!({"frame": next_frame() + 48_000});
+                    json!({"plan": studio.window("deck-a", "playAt", plan).unwrap()})
+                }
                 new => panic!("give {new} its arguments, and a deck that it does something to"),
             };
             studio.window("deck-a", command, arguments).unwrap();
@@ -768,6 +832,11 @@ mod tests {
             ("setVolume", json!({"volume": -0.1}), "the volume is -0.1"),
             ("fadeOut", json!({"durationMs": 0}), "the fade is 0 ms"),
             (
+                "stopAt",
+                json!({"frame": 0, "fadeMs": 60_001}),
+                "the fade is 60001",
+            ),
+            (
                 "fadeOut",
                 json!({"durationMs": 60_001}),
                 "the fade is 60001",
@@ -784,6 +853,8 @@ mod tests {
             ("play", json!({"song": "a"}), "unknown field `song`"),
             ("fadeOut", json!({"durationMs": 1.5}), "invalid type"),
             ("seek", json!([]), "invalid"),
+            ("playAt", json!({"frame": 1.5}), "invalid type"),
+            ("playAt", json!({"frame": -1}), "invalid value"),
         ] {
             let Err(CommandError::WrongPayload { problem: given }) = window(command, payload)
             else {

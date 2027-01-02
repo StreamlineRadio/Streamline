@@ -14,6 +14,12 @@ interface commands {
 	seek: func(deck: string, seconds: f64) -> result<_, call-error>;
 	set-volume: func(deck: string, volume: f64) -> result<_, call-error>;
 	fade-out: func(deck: string, duration-ms: u32) -> result<_, call-error>;
+	play-at: func(deck: string, frame: u64) -> result<u64, call-error>;
+	stop-at: func(deck: string, frame: u64, fade-ms: u32) -> result<u64, call-error>;
+	cancel-plan: func(deck: string, plan: u64) -> result<bool, call-error>;
+
+	/// The frame that the engine renders next.
+	now: func() -> result<u64, call-error>;
 
 	/// Follows the state of these interfaces from here on.
 	follow: func(interfaces: list<string>) -> result<_, call-error>;
@@ -27,6 +33,7 @@ interface commands {
 }
 
 world remote {
+	import streamline:host/engine@1.0.0;
 	import streamline:host/state@1.0.0;
 	import streamline:deck/client@1.0.0;
 	export streamline:host/subscriber@1.0.0;

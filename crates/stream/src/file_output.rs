@@ -10,11 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use jiff::ZonedDateTime;
 use same_file::Handle;
 use streamline_encode::ByteReader;
 
-use crate::file_name::has_a_name;
+use crate::file_name::{has_a_name, remove_file};
 use crate::path_template::FilePath;
 
 /// How often the thread looks for new output.
@@ -78,7 +77,8 @@ pub trait Disk: Send + 'static {
 pub trait OutputFile: Write + Seek + Send {
     fn is_empty(&self) -> io::Result<bool>;
 
-    /// Removes the file from its folder. Another file that has its name by now stays.
+    /// Removes the file from its folder when it is empty. Another file that has its name by now
+    /// stays.
     fn remove(&mut self) -> io::Result<()>;
 
     /// Waits until everything that was written is on the disk.
@@ -131,8 +131,10 @@ impl OutputFile for RealFile {
     }
 
     fn remove(&mut self) -> io::Result<()> {
-        if self.has_its_path()? {
-            fs::remove_file(&self.path)?;
+        // Some network shares give all files the same id, and then another file passes for this one.
+        let is_empty = self.is_empty()? && fs::metadata(&self.path)?.len() == 0;
+        if is_empty && self.has_its_path()? {
+            remove_file(&self.file, &self.path)?;
         }
         Ok(())
     }
@@ -304,25 +306,18 @@ impl<D: Disk> Recorder<D> {
 
     fn create_file(&mut self) -> Result<Box<dyn OutputFile>, FileError> {
         self.path = PathBuf::from(&self.template);
-        let now = ZonedDateTime::now().datetime();
+        let start = self.reader.file_start();
         let file_path =
-            FilePath::new(&self.template, self.extension, now).ok_or(FileError::Missing)?;
+            FilePath::new(&self.template, self.extension, start).ok_or(FileError::Missing)?;
         self.path = file_path.numbered(1);
         let mut folder = file_path.folder.clone();
         for subfolder in &file_path.subfolders {
             folder.push(subfolder);
             self.disk.create_folder(&folder)?;
         }
-        let mut number = 1;
-        loop {
-            match self.disk.create_file(&self.path) {
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    number += 1;
-                    self.path = file_path.numbered(number);
-                }
-                created => return Ok(created?),
-            }
-        }
+        let (path, file) = file_path.first_free(|path| self.disk.create_file(path));
+        self.path = path;
+        Ok(file?)
     }
 
     fn complete_file(&mut self, final_header: Option<Vec<u8>>) -> Result<(), FileError> {
@@ -361,5 +356,43 @@ impl OpenFile {
             self.synced_at = Instant::now();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_empty_file_is_removed() {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, text, is_removed) in [("empty", "", true), ("not empty", "a", false)] {
+            let path = folder.path().join(name);
+            let mut file = RealDisk.create_file(&path).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+
+            file.remove().unwrap();
+
+            drop(file);
+            assert_eq!(!path.exists(), is_removed, "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_allows_no_delete_can_open_a_file_that_is_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const SHARE_READ_AND_WRITE: u32 = 3;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("show");
+        let _file = RealDisk.create_file(&path).unwrap();
+
+        let opened = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_AND_WRITE)
+            .open(&path);
+
+        assert!(opened.is_ok(), "{opened:?}");
     }
 }

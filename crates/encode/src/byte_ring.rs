@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use jiff::civil::DateTime;
+
 /// The output of one call to a codec.
 #[derive(Default)]
 pub(crate) struct Chunk {
@@ -18,6 +20,8 @@ pub(crate) struct Chunk {
     pub(crate) ends_in: Option<Arc<[u8]>>,
     /// Which file of the encoder the chunk is in, counted from 0. A stream only has the first.
     pub(crate) file: u64,
+    /// When the audio of that file starts, on the clock of the computer. Not set in a stream.
+    pub(crate) file_start: DateTime,
     /// With the last chunk of a file, of a codec that has a final header. That chunk can be empty.
     pub(crate) file_end: Option<FileEnd>,
 }

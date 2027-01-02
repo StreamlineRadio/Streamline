@@ -23,7 +23,9 @@ pub use icecast::{IcecastClient, IcecastConfig};
 #[cfg(feature = "test-roots")]
 pub use metadata::send_titles_trusting;
 pub use metadata::{send_titles, send_titles_to_shoutcast};
-pub use path_template::{ParsedPathTemplate, compose_path_template, parse_path_template};
+pub use path_template::{
+    ParsedPathTemplate, compose_path_template, parse_path_template, path_of_new_file,
+};
 #[cfg(feature = "test-roots")]
 pub use reconnect::stream_with_reconnect_trusting;
 pub use reconnect::{

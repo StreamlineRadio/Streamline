@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use flac_codec::decode::FlacSampleReader;
 use flac_codec::stream::FrameIterator;
-use streamline_encode::{ByteReader, Codec, CodecError, Dropouts, Encoder, FlacCodec, PcmFormat};
+use streamline_encode::{
+    ByteReader, Codec, CodecError, Dropouts, Encoder, FlacCodec, FlacDepth, PcmFormat,
+};
 use streamline_media::{Deck, DeckEvent};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error;
@@ -39,6 +41,16 @@ const STEPS: f32 = 8_388_608.0;
 /// as the same `f32`.
 fn in_24_bits(sample: f32) -> f32 {
     ((sample * STEPS).round() / STEPS).clamp(-1.0, 1.0 - 1.0 / STEPS)
+}
+
+/// The steps that 16 bits have from 0 to full scale.
+const STEPS_16: f32 = 32_768.0;
+
+/// The same for 16 bits, by plain rounding.
+fn in_16_bits(pcm: &[f32]) -> Vec<f32> {
+    pcm.iter()
+        .map(|sample| ((sample * STEPS_16).round() / STEPS_16).clamp(-1.0, 1.0 - 1.0 / STEPS_16))
+        .collect()
 }
 
 fn formats() -> impl Iterator<Item = PcmFormat> {
@@ -111,7 +123,11 @@ fn encode(format: PcmFormat, pcm: &[f32]) -> Vec<u8> {
 
 /// The file with the final header over its start.
 fn encode_complete(format: PcmFormat, pcm: &[f32]) -> Vec<u8> {
-    let mut codec = FlacCodec::new(format).unwrap();
+    encode_with_depth(FlacDepth::Bits24, format, pcm)
+}
+
+fn encode_with_depth(depth: FlacDepth, format: PcmFormat, pcm: &[f32]) -> Vec<u8> {
+    let mut codec = FlacCodec::with_depth(format, depth).unwrap();
     let mut file = encode_chunks(&mut codec, pcm, UNEVEN_FRAMES).concat();
     let header = codec.final_header().unwrap();
     assert_eq!(header.len(), HEADER_BYTES);
@@ -121,6 +137,7 @@ fn encode_complete(format: PcmFormat, pcm: &[f32]) -> Vec<u8> {
 
 struct Decoded {
     format: PcmFormat,
+    bits_per_sample: Option<u32>,
     samples: Vec<f32>,
     /// What the header says.
     frames: Option<u64>,
@@ -144,7 +161,6 @@ fn decode(file: &[u8]) -> Decoded {
     let track = reader.default_track(TrackType::Audio).unwrap();
     let frames = track.num_frames;
     let codec_params = track.codec_params.as_ref().unwrap().audio().unwrap();
-    assert_eq!(codec_params.bits_per_sample, Some(24));
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(codec_params, &AudioDecoderOptions::default().verify(true))
         .unwrap();
@@ -153,6 +169,7 @@ fn decode(file: &[u8]) -> Decoded {
             sample_rate: 0,
             channels: 0,
         },
+        bits_per_sample: codec_params.bits_per_sample,
         samples: Vec::new(),
         frames,
         md5_is_right: None,
@@ -194,23 +211,31 @@ fn every_sample_comes_back_in_every_format() {
             ("silence", vec![0.0; samples]),
             ("full scale", square(format, FRAMES)),
         ] {
-            let decoded = decode(&encode_complete(format, &pcm));
+            for (depth, bits, pcm) in [
+                (FlacDepth::Bits16, 16, in_16_bits(&pcm)),
+                (FlacDepth::Bits24, 24, pcm),
+            ] {
+                let decoded = decode(&encode_with_depth(depth, format, &pcm));
 
-            assert_eq!(decoded.format, format, "{name}");
-            assert_eq!(decoded.frames, Some(FRAMES as u64), "{name}, {format:?}");
-            assert!(decoded.samples == pcm, "{name}, {format:?}");
-            assert_eq!(decoded.md5_is_right, Some(true), "{name}, {format:?}");
+                let case = format!("{name}, {format:?}, {bits} bits");
+                assert_eq!(decoded.format, format, "{case}");
+                assert_eq!(decoded.bits_per_sample, Some(bits), "{case}");
+                assert_eq!(decoded.frames, Some(FRAMES as u64), "{case}");
+                assert!(decoded.samples == pcm, "{case}");
+                assert_eq!(decoded.md5_is_right, Some(true), "{case}");
+            }
         }
     }
 }
 
-/// Decodes with the decoder of the crate that encodes, for a second opinion.
-fn decode_with_flac_codec(file: &[u8]) -> Result<Vec<f32>, flac_codec::Error> {
+/// Decodes with the decoder of the crate that encodes, for a second opinion. `steps` is how many
+/// there are from 0 to full scale.
+fn decode_with_flac_codec(file: &[u8], steps: f32) -> Result<Vec<f32>, flac_codec::Error> {
     let mut samples = Vec::new();
     FlacSampleReader::new(file)?.read_to_end(&mut samples)?;
     Ok(samples
         .iter()
-        .map(|&sample| sample as f32 / STEPS)
+        .map(|&sample| sample as f32 / steps)
         .collect())
 }
 
@@ -275,14 +300,23 @@ fn the_last_frame_can_have_any_length() {
                     channels,
                     ..STEREO_48_KHZ
                 };
-                let file = encode_complete(format, pcm);
+                for (depth, steps, pcm) in [
+                    (FlacDepth::Bits16, STEPS_16, in_16_bits(pcm)),
+                    (FlacDepth::Bits24, STEPS, pcm.clone()),
+                ] {
+                    let file = encode_with_depth(depth, format, &pcm);
 
-                let decoded = decode(&file);
+                    let decoded = decode(&file);
 
-                let case = format!("{frames} frames, {channels} ch, {name}, {other_name}");
-                assert!(decoded.samples == *pcm, "{case}");
-                assert_eq!(decoded.md5_is_right, Some(true), "{case}");
-                assert!(decode_with_flac_codec(&file).unwrap() == *pcm, "{case}");
+                    let case =
+                        format!("{frames} frames, {channels} ch, {name}, {other_name}, {depth:?}");
+                    assert!(decoded.samples == pcm, "{case}");
+                    assert_eq!(decoded.md5_is_right, Some(true), "{case}");
+                    assert!(
+                        decode_with_flac_codec(&file, steps).unwrap() == pcm,
+                        "{case}"
+                    );
+                }
             }
         }
     }
@@ -327,6 +361,83 @@ fn audio_that_24_bits_have_no_room_for_is_rounded_and_clipped() {
         (f32::NAN, 0.0),
     ] {
         let decoded = decode(&encode_complete(STEREO_48_KHZ, &[sample, 0.25]));
+
+        assert_eq!(decoded.samples, [expected, 0.25], "{sample}");
+    }
+}
+
+/// How loud a tone of `frequency` is in the samples of a channel, from 0 to 1. Over seconds, noise
+/// doesn't add up and a tone does.
+fn amplitude(samples: &[f32], frequency: usize) -> f64 {
+    let (mut sine, mut cosine) = (0.0, 0.0);
+    for (frame, sample) in samples.iter().enumerate() {
+        let phase =
+            f64::from(std::f32::consts::TAU) * (frame * frequency % 48_000) as f64 / 48_000.0;
+        sine += f64::from(*sample) * phase.sin();
+        cosine += f64::from(*sample) * phase.cos();
+    }
+    2.0 * sine.hypot(cosine) / samples.len() as f64
+}
+
+fn decibels(amplitude: f64) -> f64 {
+    20.0 * amplitude.max(1e-12).log10()
+}
+
+/// Plain rounding loses a tone that is smaller than half a step, and adds harmonics to one of a few
+/// steps. With dither both come through clean, for a little noise.
+#[test]
+fn a_quiet_tone_comes_through_in_16_bits() {
+    const TONE: usize = 1_000;
+    let format = PcmFormat {
+        sample_rate: 48_000,
+        channels: 1,
+    };
+    println!("tone, rounding or dither: level of the tone, its loudest harmonic, all noise");
+    for steps in [0.4, 1.0, 10.3] {
+        let pcm: Vec<f32> = (0..10 * 48_000)
+            .map(|frame| {
+                let phase = TAU * (frame % 48) as f32 / 48.0 + 0.3;
+                steps / STEPS_16 * phase.sin()
+            })
+            .collect();
+        let level = decibels(f64::from(steps / STEPS_16));
+        let measure = |name: &str, samples: &[f32]| {
+            let tone = decibels(amplitude(samples, TONE)) - level;
+            let harmonic = (2..24)
+                .map(|number| amplitude(samples, number * TONE))
+                .fold(0.0, f64::max);
+            let harmonic = decibels(harmonic) - level;
+            let errors = samples.iter().zip(&pcm).map(|(a, b)| f64::from(a - b));
+            let error = errors.map(|error| error * error).sum::<f64>() / pcm.len() as f64;
+            let noise = decibels((2.0 * error).sqrt());
+            println!("{level:.1} dBFS, {name}: {tone:.2} dB, {harmonic:.1} dB, {noise:.1} dBFS");
+            (tone, harmonic, noise)
+        };
+        measure("rounding", &in_16_bits(&pcm));
+        let file = encode_with_depth(FlacDepth::Bits16, format, &pcm);
+
+        let (tone, harmonic, noise) = measure("FLAC", &decode(&file).samples);
+
+        assert!(tone.abs() < 0.1, "{level} dBFS: {tone} dB");
+        // What is left at the harmonics is the noise.
+        assert!(harmonic < -40.0, "{level} dBFS: {harmonic} dB");
+        assert!(noise < -93.0, "{level} dBFS: {noise} dBFS");
+    }
+}
+
+#[test]
+fn audio_that_16_bits_have_no_room_for_is_clipped() {
+    let highest = 1.0 - 1.0 / STEPS_16;
+    for (sample, expected) in [
+        (highest, highest),
+        (1.0, highest),
+        (f32::INFINITY, highest),
+        (-1.0, -1.0),
+        (-1.5, -1.0),
+        (f32::NAN, 0.0),
+    ] {
+        let pcm = [sample, 0.25];
+        let decoded = decode(&encode_with_depth(FlacDepth::Bits16, STEREO_48_KHZ, &pcm));
 
         assert_eq!(decoded.samples, [expected, 0.25], "{sample}");
     }
@@ -582,33 +693,38 @@ fn ffmpeg_decodes_the_same_samples() {
             square(format, 1_003),
         ]
         .concat();
-        fs::write(&path, encode_complete(format, &pcm)).unwrap();
+        for (depth, pcm) in [
+            (FlacDepth::Bits16, in_16_bits(&pcm)),
+            (FlacDepth::Bits24, pcm),
+        ] {
+            fs::write(&path, encode_with_depth(depth, format, &pcm)).unwrap();
 
-        let decoding = Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-xerror",
-                "-err_detect",
-                "crccheck+explode",
-                "-i",
-            ])
-            .arg(&path)
-            .args(["-f", "f32le", "-"])
-            .output();
-        let output = match decoding {
-            Err(err) if err.kind() == ErrorKind::NotFound => return,
-            output => output.unwrap(),
-        };
+            let decoding = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-err_detect",
+                    "crccheck+explode",
+                    "-i",
+                ])
+                .arg(&path)
+                .args(["-f", "f32le", "-"])
+                .output();
+            let output = match decoding {
+                Err(err) if err.kind() == ErrorKind::NotFound => return,
+                output => output.unwrap(),
+            };
 
-        assert!(output.status.success(), "{output:?}");
-        let decoded: Vec<f32> = output
-            .stdout
-            .as_chunks()
-            .0
-            .iter()
-            .map(|&sample| f32::from_le_bytes(sample))
-            .collect();
-        assert!(decoded == pcm, "{format:?}");
+            assert!(output.status.success(), "{output:?}");
+            let decoded: Vec<f32> = output
+                .stdout
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&sample| f32::from_le_bytes(sample))
+                .collect();
+            assert!(decoded == pcm, "{format:?}, {depth:?}");
+        }
     }
 }

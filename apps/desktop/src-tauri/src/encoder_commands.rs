@@ -382,6 +382,8 @@ mod tests {
             path_template: folder.join("show.{format}").to_str().unwrap().to_owned(),
             rotate_every_minutes: Some(60),
             rotate_every_megabytes: None,
+            rotate_on_the_clock: false,
+            flac_depth: Default::default(),
         }
     }
 

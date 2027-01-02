@@ -31,7 +31,7 @@ pub(crate) fn pcm_ring(capacity: usize) -> (PcmWriter, PcmReader) {
             ring: Arc::clone(&ring),
             carry: None,
         },
-        PcmReader { ring },
+        PcmReader { ring, position: 0 },
     )
 }
 
@@ -101,6 +101,7 @@ impl PcmWriter {
 
 pub(crate) struct PcmReader {
     ring: Arc<Ring>,
+    position: u64,
 }
 
 impl PcmReader {
@@ -126,6 +127,7 @@ impl PcmReader {
                 )
                 .is_ok()
             {
+                self.position = read + count as u64;
                 return count;
             }
         }
@@ -135,6 +137,16 @@ impl PcmReader {
         let read = self.ring.read.load(Ordering::Acquire);
         let write = self.ring.write.load(Ordering::Acquire);
         (write - read) as usize
+    }
+
+    /// Where the last pop ended, in all the samples that the ring got. The dropped ones count too.
+    pub(crate) fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// How many samples the ring got so far.
+    pub(crate) fn written(&self) -> u64 {
+        self.ring.write.load(Ordering::Acquire)
     }
 
     /// Samples dropped because the ring was full.
@@ -195,6 +207,20 @@ mod tests {
 
         assert_eq!(reader.dropped(), 4);
         assert_eq!(pop_all(&mut reader), samples(5..=12));
+    }
+
+    #[test]
+    fn the_position_counts_what_was_dropped_before_it() {
+        let (mut writer, mut reader) = pcm_ring(8);
+        writer.push(&samples(1..=8));
+        writer.push(&samples(9..=12));
+        assert_eq!((reader.position(), reader.written()), (0, 12));
+
+        let mut out = [0.0; 2];
+        reader.pop(&mut out);
+
+        assert_eq!(out.to_vec(), samples(5..=6));
+        assert_eq!((reader.position(), reader.written()), (6, 12));
     }
 
     #[test]

@@ -9,11 +9,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use jiff::civil::DateTime;
+use jiff::{SignedDuration, ZonedDateTime};
+
 use crate::aac::AacError;
 use crate::byte_ring::{ByteRing, Chunk, FileEnd};
 use crate::convert::{Converter, PcmFormat};
 use crate::ogg_pages;
 use crate::pcm_ring::{PcmReader, PcmWriter, pcm_ring};
+use crate::recording_clock::{Clock, RecordingClock};
 use crate::stream_tags::StreamTags;
 
 /// The sample rate of the audio an encoder takes in: the engine's internal rate.
@@ -26,6 +30,9 @@ pub const STATUS_INTERVAL: Duration = Duration::from_millis(500);
 const PCM_RING_SECONDS: usize = 2;
 const BYTE_RING_SECONDS: usize = 30;
 const CHUNK_FRAMES: usize = 4_096;
+/// What the end of a file can take on top of a second at its bitrate. That is for the lowest
+/// bitrates: MP3 at 8 kbps and Ogg Vorbis at 32 kbps go over their second by up to 2,500 bytes.
+const FILE_END_BYTES: u64 = 3_000;
 const IDLE_POLL: Duration = Duration::from_millis(5);
 const LISTENERS_UNKNOWN: u32 = u32::MAX;
 
@@ -151,8 +158,13 @@ pub struct EncoderStatus {
 pub struct Rotation {
     /// The length of a file, in audio.
     pub every: Option<Duration>,
+    /// Counts [`Rotation::every`] from midnight on the clock of the computer, in whole seconds, in
+    /// place of from the start. The first file is shorter when the start is in between, and every
+    /// midnight starts a file. When the clock is set, the next file starts where `every` comes next
+    /// in the new time.
+    pub on_the_clock: bool,
     /// The most bytes in a file. It has to leave room for more than a second at the bitrate of the
-    /// codec: the encoder ends a file that has less than that left.
+    /// codec and 3,000 bytes: the encoder ends a file that has less than that left.
     pub max_bytes: Option<u64>,
 }
 
@@ -198,15 +210,38 @@ impl Encoder {
     /// Like [`Encoder::start`], for files: the output of every codec is one. The [`ByteReader`]
     /// goes from file to file with [`ByteReader::next_file`].
     pub fn start_files(
+        make_codec: MakeCodec,
+        rotation: Rotation,
+        on_status: impl FnMut(EncoderStatus) + Send + 'static,
+    ) -> io::Result<(Encoder, PcmWriter, ByteReader)> {
+        let clock = Box::new(|| ZonedDateTime::now().datetime());
+        Self::start_files_with_clock(make_codec, rotation, clock, on_status)
+    }
+
+    /// [`Encoder::start_files`] with another clock than the one of the computer, for tests that set
+    /// the time. It is read on the encoder thread.
+    pub fn start_files_with_clock(
         mut make_codec: MakeCodec,
         rotation: Rotation,
+        clock: Clock,
         on_status: impl FnMut(EncoderStatus) + Send + 'static,
     ) -> io::Result<(Encoder, PcmWriter, ByteReader)> {
         let codec = make_codec().map_err(io::Error::other)?;
         let format = codec.pcm_format();
+        let (on_the_clock, from_the_start) = if rotation.on_the_clock {
+            (rotation.every, None)
+        } else {
+            (None, rotation.every)
+        };
         let next_files = NextFiles {
             make_codec,
-            max_samples: rotation.every.map(|every| {
+            clock: RecordingClock::new(
+                clock,
+                on_the_clock.map(|every| every.as_secs().max(1) as i64),
+            ),
+            block: (0, DateTime::default()),
+            cut: None,
+            max_samples: from_the_start.map(|every| {
                 let frames = (every.as_secs_f64() * f64::from(format.sample_rate)).round();
                 (frames as u64).max(1) * format.channels as u64
             }),
@@ -248,6 +283,7 @@ impl Encoder {
             next_files,
             file: File::default(),
             frames: 0,
+            samples: 0,
             unheard_samples: 0,
             setbacks: Setbacks::default(),
             bytes: 0,
@@ -265,6 +301,7 @@ impl Encoder {
             output,
             stream_starter: StreamStarter(next_tags),
             file: 0,
+            file_start: DateTime::default(),
             file_end: None,
             sink_is_in: None,
             sink_bytes: 0,
@@ -300,6 +337,8 @@ pub struct ByteReader {
     stream_starter: StreamStarter,
     /// The file that the sink is at.
     file: u64,
+    /// See [`ByteReader::file_start`].
+    file_start: DateTime,
     /// The end of that file, once the sink has its last chunk.
     file_end: Option<FileEnd>,
     /// The headers of the Ogg stream or the FLAC file that the sink has the start of.
@@ -329,9 +368,11 @@ impl ByteReader {
             mut bytes,
             starts_in,
             ends_in,
+            file_start,
             file_end,
             ..
         } = self.output.bytes.pop(self.file)?;
+        self.file_start = file_start;
         self.file_end = file_end;
         if bytes.is_empty() {
             return None;
@@ -372,6 +413,12 @@ impl ByteReader {
             }
             _ => false,
         }
+    }
+
+    /// When the audio of the file starts, on the clock of the computer. The sink can have it much
+    /// later. Known once [`ByteReader::pop`] has given a chunk of the file, and never for a stream.
+    pub fn file_start(&self) -> DateTime {
+        self.file_start
     }
 
     /// For a sink that starts from nothing, like a new connection. Drops the oldest chunks until at
@@ -447,7 +494,10 @@ struct Worker {
     /// `None` when there is only one file, or a stream.
     next_files: Option<NextFiles>,
     file: File,
+    /// Input frames encoded.
     frames: u64,
+    /// Samples that the codecs of all files got.
+    samples: u64,
     /// Samples that the codec got since its last output.
     unheard_samples: usize,
     /// Of the codecs of the files before this one.
@@ -457,6 +507,13 @@ struct Worker {
 
 struct NextFiles {
     make_codec: MakeCodec,
+    clock: RecordingClock,
+    /// The number of the first frame in the last block of input, as [`Worker::frames`] counts them,
+    /// and its moment.
+    block: (u64, DateTime),
+    /// The sample that starts the next file because of the clock, as [`Worker::samples`] counts
+    /// them, and its moment. The converter can still have it.
+    cut: Option<(u64, DateTime)>,
     /// Samples in the format of the codec, of all channels together.
     max_samples: Option<u64>,
     max_bytes: Option<u64>,
@@ -467,6 +524,8 @@ struct NextFiles {
 struct File {
     /// Counted from 0.
     index: u64,
+    /// When its audio starts.
+    start: DateTime,
     samples: u64,
     bytes: u64,
 }
@@ -522,11 +581,47 @@ impl Worker {
             self.codec.start_stream(tags.clone());
             self.tags = Some(tags);
         }
+        let frames = (pcm.len() / INPUT_CHANNELS) as u64;
+        self.look_at_the_clock(frames);
         self.converted.clear();
         self.converter.convert(pcm, &mut self.converted);
         self.encode_converted()?;
-        self.frames += (pcm.len() / INPUT_CHANNELS) as u64;
+        self.frames += frames;
         Ok(())
+    }
+
+    /// Finds out when the audio is from that was just taken from the ring, and whether a new file
+    /// starts in it.
+    fn look_at_the_clock(&mut self, frames: u64) {
+        let Some(next_files) = &mut self.next_files else {
+            return;
+        };
+        let end = self.input.position() / INPUT_CHANNELS as u64;
+        let written = self.input.written() / INPUT_CHANNELS as u64;
+        let time = next_files.clock.time_of(end - frames..end, written);
+        next_files.block = (self.frames, time.starts);
+        if self.frames == 0 {
+            self.file.start = time.starts;
+        }
+        if let Some((frame, moment)) = time.next_file {
+            let format = self.codec.pcm_format();
+            let frame = (self.frames + frame) * u64::from(format.sample_rate);
+            let sample = frame.div_ceil(u64::from(INPUT_SAMPLE_RATE)) * format.channels as u64;
+            // The first file already starts at the first sample.
+            next_files.cut = (sample > 0).then_some((sample, moment));
+        }
+    }
+
+    /// When the next sample for the codec was on the clock of the computer.
+    fn moment(&self) -> DateTime {
+        let Some(NextFiles { block, .. }) = &self.next_files else {
+            return DateTime::default();
+        };
+        let format = self.codec.pcm_format();
+        let samples_per_second = f64::from(format.sample_rate) * format.channels as f64;
+        let seconds = self.samples as f64 / samples_per_second
+            - block.0 as f64 / f64::from(INPUT_SAMPLE_RATE);
+        block.1 + SignedDuration::from_secs_f64(seconds)
     }
 
     fn encode_converted(&mut self) -> Result<(), CodecError> {
@@ -544,6 +639,7 @@ impl Worker {
             self.unheard_samples += pcm.len();
             self.push(bytes, starts_in, false);
             self.file.samples += pcm.len() as u64;
+            self.samples += pcm.len() as u64;
             rest = later;
         }
         self.converted = converted;
@@ -556,29 +652,38 @@ impl Worker {
             return u64::MAX;
         };
         // What the codec makes of the next samples is only known afterwards, and it holds some back.
-        let next_bytes = self.output.bytes_per_second as u64;
+        let next_bytes = self.output.bytes_per_second as u64 + FILE_END_BYTES;
         let is_full = next_files
             .max_bytes
             .is_some_and(|max_bytes| self.file.bytes + next_bytes > max_bytes);
         if is_full && self.file.samples > 0 {
             return 0;
         }
+        let before_the_cut = next_files
+            .cut
+            .map_or(u64::MAX, |(sample, _)| sample - self.samples);
         next_files
             .max_samples
             .map_or(u64::MAX, |max_samples| max_samples - self.file.samples)
+            .min(before_the_cut)
     }
 
     fn start_next_file(&mut self) -> Result<(), CodecError> {
         self.finish_file()?;
         self.setbacks = self.all_setbacks();
+        let mut start = self.moment();
         if let Some(next_files) = &mut self.next_files {
             self.codec = (next_files.make_codec)()?;
+            if let Some((_, moment)) = next_files.cut.take_if(|cut| cut.0 == self.samples) {
+                start = moment;
+            }
         }
         if let Some(tags) = &self.tags {
             self.codec.start_stream(tags.clone());
         }
         self.file = File {
             index: self.file.index + 1,
+            start,
             ..File::default()
         };
         Ok(())
@@ -629,6 +734,7 @@ impl Worker {
                 starts_in,
                 ends_in: self.codec.stream_headers(),
                 file: self.file.index,
+                file_start: self.file.start,
                 file_end,
             });
         }

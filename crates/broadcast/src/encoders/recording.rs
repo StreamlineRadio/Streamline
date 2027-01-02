@@ -3,16 +3,17 @@
 
 use std::io;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use streamline_core::toasts::Toast;
 use streamline_db::encoder_configs::EncoderConfig;
 use streamline_encode::{
-    AacCodec, AacProgram, BitrateMode, ByteReader, Codec, Encoder, FlacCodec, MakeCodec, Mp3Codec,
-    OpusCodec, PcmFormat, Rotation, StreamTags, VorbisCodec,
+    AacCodec, AacProgram, BitrateMode, ByteReader, Codec, Encoder, FlacCodec, FlacDepth, MakeCodec,
+    Mp3Codec, OpusCodec, PcmFormat, Rotation, StreamTags, VorbisCodec,
 };
-use streamline_stream::{FileError, FileOutput, FileStatus};
+use streamline_stream::{FileError, FileOutput, FileStatus, path_of_new_file};
 use tokio::runtime::Handle;
 
 use super::{
@@ -38,6 +39,12 @@ pub struct RecordingConfig {
     /// Starts a new file before one gets larger than this, in megabytes of 1,048,576 bytes. The
     /// database has no column for it yet, so a saved recording has none.
     pub rotate_every_megabytes: Option<NonZeroU32>,
+    /// Counts `rotate_every_minutes` from midnight on the clock of the computer, in place of from
+    /// the start. The database has no column for it yet, and none for `flac_depth`, so a saved
+    /// recording has the defaults.
+    pub rotate_on_the_clock: bool,
+    /// Only FLAC uses it.
+    pub flac_depth: FlacDepth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +105,14 @@ impl RecordingConfig {
             path_template: row.path_template.unwrap_or_default(),
             rotate_every_minutes: row.rotate_every_minutes,
             rotate_every_megabytes: None,
+            rotate_on_the_clock: false,
+            flac_depth: FlacDepth::default(),
         })
+    }
+
+    /// The path that a file started now would get, see [`path_of_new_file`].
+    pub fn path_of_new_file(&self) -> Option<PathBuf> {
+        path_of_new_file(&self.path_template, self.format.extension())
     }
 
     /// The row in the `encoder_configs` table.
@@ -134,6 +148,7 @@ impl RecordingConfig {
             every: self
                 .rotate_every_minutes
                 .map(|minutes| Duration::from_secs(60 * u64::from(minutes))),
+            on_the_clock: self.rotate_on_the_clock,
             max_bytes: self
                 .rotate_every_megabytes
                 .map(|megabytes| u64::from(megabytes.get()) * MEGABYTE),
@@ -142,6 +157,7 @@ impl RecordingConfig {
 
     fn codec_maker(&self, aac_program: AacProgram, runtime: Handle) -> MakeCodec {
         let (format, bitrate_kbps) = (self.format, self.bitrate_kbps);
+        let flac_depth = self.flac_depth;
         let pcm_format = PcmFormat {
             sample_rate: self.sample_rate,
             channels: usize::from(self.channels),
@@ -169,7 +185,7 @@ impl RecordingConfig {
                     pcm_format,
                     StreamTags::default(),
                 )?),
-                RecordingFormat::Flac => Box::new(FlacCodec::new(pcm_format)?),
+                RecordingFormat::Flac => Box::new(FlacCodec::with_depth(pcm_format, flac_depth)?),
             };
             Ok(codec)
         })
@@ -276,7 +292,7 @@ impl Encoders {
 mod tests {
     use std::fs;
     use std::io::{ErrorKind, Seek, SeekFrom, Write};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::{Mutex, mpsc};
     use std::thread;
     use std::time::Instant;
@@ -305,6 +321,8 @@ mod tests {
             path_template: folder.join("show.{format}").to_str().unwrap().to_owned(),
             rotate_every_minutes: None,
             rotate_every_megabytes: None,
+            rotate_on_the_clock: false,
+            flac_depth: FlacDepth::default(),
         }
     }
 
@@ -806,8 +824,35 @@ mod tests {
             config.rotation(),
             Rotation {
                 every: Some(Duration::from_secs(5_400)),
+                on_the_clock: false,
                 max_bytes: Some(4_294_967_296),
             }
         );
+        let on_the_clock = RecordingConfig {
+            rotate_on_the_clock: true,
+            ..config
+        };
+        assert!(on_the_clock.rotation().on_the_clock);
+    }
+
+    #[test]
+    fn flac_is_recorded_in_16_bits_at_the_path_that_was_told() {
+        let host = host();
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("show.flac"), "an older show").unwrap();
+        let config = RecordingConfig {
+            flac_depth: FlacDepth::Bits16,
+            ..recording(folder.path(), RecordingFormat::Flac)
+        };
+        let path = config.path_of_new_file().unwrap();
+        assert_eq!(path, folder.path().join("show (2).flac"));
+
+        host.encoders.start_recording(config).unwrap();
+        wait_for_state(&host, "live");
+        host.encoders.stop("recording");
+
+        // 48,000 samples a second in 16 bits for each of the 2 channels.
+        assert_eq!(status(&host.store, "recording")["bitrateKbps"], 1_536);
+        assert!(is_complete(&path));
     }
 }

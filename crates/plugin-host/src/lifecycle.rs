@@ -160,7 +160,7 @@ pub enum ModuleStatus {
 #[serde(rename_all = "camelCase")]
 pub enum StopReason {
     Crashed,
-    /// It took too long or computed too much, its start never ended, or its page did not answer.
+    /// It computed for too long, its start never ended, or its page did not answer.
     Hung,
     /// Its page asked for more than the app can take.
     Flooded,
@@ -1723,7 +1723,7 @@ fn requires(manifest: &Manifest) -> Vec<InterfaceId> {
 
 fn why(crash: &Crash) -> StopReason {
     match crash {
-        Crash::OutOfTime | Crash::OutOfFuel => StopReason::Hung,
+        Crash::OutOfTime => StopReason::Hung,
         Crash::Trapped(_) => StopReason::Crashed,
     }
 }

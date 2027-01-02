@@ -90,6 +90,8 @@ Release build on a desktop with Linux. The files are WASM from other projects, p
 
 The memory is the most that the program ever had, in a program that only loads this plugin. After the load it was 762 MB for the largest file before, and is 33 MB now. Rust and the system keep much of what wasmtime gives back.
 
+The code still counted its instructions then. Since #958 it doesn't, and a first load takes a fifth less time. [ADR 0002](./0002-wasm-runtime.md#what-it-saves-to-not-count-instructions) has those numbers.
+
 ### The estimate against the real memory
 
 A test compiles 16 components that each have a lot of one thing, with a limit of what the estimate says and 20 to 32 MB for the process itself. It always uses 4 threads, because the estimate has room for the 4 largest functions at once, and with fewer it takes less. When one needs more, the test is red. So an update of wasmtime that needs more memory for something shows up there. On Linux it also checks that the estimate isn't more than 10 times too high.

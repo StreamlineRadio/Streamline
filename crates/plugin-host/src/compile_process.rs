@@ -46,7 +46,7 @@ pub(crate) use child::MAX_THREADS;
 /// What the app starts itself with. It is not for users.
 const ARGUMENT: &str = "--compile-plugin";
 
-/// The most code that a module may become. For real logic of 5 MB it is 21 MB.
+/// The most code that a module may become. For real logic of 3.5 MB it is 11 MB.
 pub(crate) const MAX_CODE_BYTES: usize = 128 << 20;
 
 /// Of what the process says when something goes wrong with it.

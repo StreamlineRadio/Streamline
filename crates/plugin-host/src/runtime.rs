@@ -65,15 +65,12 @@ const TABLES: usize = 10;
 const TABLE_ELEMENTS: usize = 100_000;
 const PARTS: usize = 10;
 
-/// What an instance may use. A call that needs more time or fuel ends the instance.
+/// What an instance may use. A call that needs more time ends the instance.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// How long a call may compute. Waiting in a host function doesn't count, and neither does the
     /// time that something else on the computer had the thread.
     pub time: Duration,
-    /// How much a call may compute: about one per WASM instruction. No computer gets to the default
-    /// before the time is over.
-    pub fuel: u64,
     /// The memory of the instance. It gets no more, and may go on without.
     pub memory_bytes: usize,
 }
@@ -82,7 +79,6 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             time: Duration::from_secs(10),
-            fuel: 1_000_000_000_000,
             memory_bytes: 128 << 20,
         }
     }
@@ -112,8 +108,6 @@ pub enum CallError {
 pub enum Crash {
     #[error("it took too long")]
     OutOfTime,
-    #[error("it computed too much")]
-    OutOfFuel,
     /// Anything else, in the words of wasmtime or of the host function that failed.
     #[error("{0}")]
     Trapped(String),
@@ -125,7 +119,6 @@ impl Crash {
     fn report(state: &mut InstanceState, function: &str, err: &wasmtime::Error) -> Self {
         let crash = match err.downcast_ref() {
             Some(Trap::Interrupt) => Crash::OutOfTime,
-            Some(Trap::OutOfFuel) => Crash::OutOfFuel,
             _ => Crash::Trapped(one_line(err.root_cause())),
         };
         let function = one_line(function);
@@ -348,7 +341,7 @@ impl ModuleRuntime {
 /// The app and the process that compiles need the same settings, or the code doesn't load.
 pub(crate) fn engine() -> Engine {
     let mut engine_config = Config::new();
-    engine_config.epoch_interruption(true).consume_fuel(true);
+    engine_config.epoch_interruption(true);
     Engine::new(&engine_config).expect("wasmtime runs on this computer")
 }
 
@@ -594,13 +587,13 @@ async fn run(
 struct Guest {
     store: Store<InstanceState>,
     instance: wasmtime::component::Instance,
-    limits: Limits,
 }
 
 impl Guest {
     async fn start(logic: &Logic, state: InstanceState, limits: Limits) -> Result<Self, Crash> {
         let mut store = Store::new(logic.component.engine(), state);
         store.limiter(|state| &mut state.limits);
+        // The bytes of one call. This counts nothing that a module computes.
         store.set_hostcall_fuel(HOST_CALL_BYTES);
         store.epoch_deadline_callback(move |state| {
             Ok(if state.data().time.spent() > limits.time {
@@ -609,16 +602,12 @@ impl Guest {
                 UpdateDeadline::Yield(1)
             })
         });
-        let time = begin(&mut store, limits);
+        let time = begin(&mut store);
         let started = time
             .measure(logic.component.instantiate_async(&mut store))
             .await;
         let instance = finish(&mut store, "its start", started)?;
-        Ok(Guest {
-            store,
-            instance,
-            limits,
-        })
+        Ok(Guest { store, instance })
     }
 
     fn function(&mut self, interface: &str, function: &str) -> Option<ComponentExportIndex> {
@@ -707,7 +696,7 @@ impl Guest {
         name: &str,
         arguments: Arguments,
     ) -> Result<(), Crash> {
-        let told = begin(&mut self.store, self.limits)
+        let told = begin(&mut self.store)
             .measure(function.call_async(&mut self.store, arguments))
             .await;
         finish(&mut self.store, name, told)
@@ -729,7 +718,7 @@ impl Guest {
             return Err(CallError::WrongArguments);
         }
         let mut results = vec![Val::Bool(false); signature.results().len()];
-        let called = begin(&mut self.store, self.limits)
+        let called = begin(&mut self.store)
             .measure(function.call_async(&mut self.store, &call.arguments, &mut results))
             .await;
         finish(&mut self.store, &call.function, called).map_err(CallError::Crashed)?;
@@ -737,10 +726,8 @@ impl Guest {
     }
 }
 
-/// Gives the next thing that a module does its fuel, and has it look at its time from the next
-/// tick on.
-fn begin(store: &mut Store<InstanceState>, limits: Limits) -> Arc<ThreadTime> {
-    store.set_fuel(limits.fuel).expect("the engine counts fuel");
+/// Has the module look at its time in the next thing that it does, from the next tick on.
+fn begin(store: &mut Store<InstanceState>) -> Arc<ThreadTime> {
     store.set_epoch_deadline(1);
     Arc::clone(&store.data().time)
 }

@@ -1773,7 +1773,7 @@ export type SettingsForm_Serialize = {
 };
 
 export type StopReason = "crashed" | 
-/**  It took too long or computed too much, its start never ended, or its page did not answer. */
+/**  It computed for too long, its start never ended, or its page did not answer. */
 "hung" | 
 /**  Its page asked for more than the app can take. */
 "flooded" | 

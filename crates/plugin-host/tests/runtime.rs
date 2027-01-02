@@ -50,7 +50,6 @@ const CLOCK_STEP: Duration = if cfg!(windows) {
 /// Far more than any test needs, so whatever ends a call here, it is not its own limits.
 const NO_LIMITS: Limits = Limits {
     time: Duration::from_secs(3600),
-    fuel: u64::MAX,
     memory_bytes: 16 << 20,
 };
 
@@ -151,7 +150,7 @@ fn song(id: u64, title: &str) -> Val {
     ])
 }
 
-/// What a crash that is not about time or fuel says.
+/// What a crash that is not about time says.
 fn trap_text(result: Result<Option<Val>, CallError>) -> String {
     match result {
         Err(CallError::Crashed(Crash::Trapped(problem))) => problem,
@@ -238,34 +237,91 @@ fn a_call_that_never_ends_runs_out_of_time() {
     assert_others_go_on(&host, &other);
 }
 
+/// A module can also hang in what the host has it do around a call. `call` hands over a text, and
+/// `ask` gets one from a host function: the module has to make room for both. `answer` cleans up
+/// after its answer. `again` never ends without a loop.
+const HANGS: &str = r#"(component
+    (import "test:module/gate@1.0.0" (instance $gate (export "who-am-i" (func (result string)))))
+    (core module $m
+        (memory (export "memory") 1)
+        (func (export "make-room") (param i32 i32 i32 i32) (result i32) (loop (br 0)) unreachable)
+        (func (export "clean-up") (loop (br 0)))
+        (func (export "call") (param i32 i32))
+        (func (export "answer"))
+        (func $again (export "again") (return_call $again)))
+    (core instance $i (instantiate $m))
+    (core func $who (canon lower (func $gate "who-am-i")
+        (memory (core memory $i "memory")) (realloc (core func $i "make-room"))))
+    (core module $asks
+        (import "gate" "who" (func $who (param i32)))
+        (func (export "ask") (call $who (i32.const 0))))
+    (core instance $a (instantiate $asks (with "gate" (instance (export "who" (func $who))))))
+    (func $call (param "text" string) (canon lift (core func $i "call")
+        (memory (core memory $i "memory")) (realloc (core func $i "make-room"))))
+    (func $ask (canon lift (core func $a "ask")))
+    (func $answer (canon lift (core func $i "answer") (post-return (core func $i "clean-up"))))
+    (func $again (canon lift (core func $i "again")))
+    (instance $commands
+        (export "call" (func $call)) (export "ask" (func $ask))
+        (export "answer" (func $answer)) (export "again" (func $again)))
+    (export "test:module/commands@1.0.0" (instance $commands)))"#;
+
 #[test]
-fn a_call_that_never_ends_runs_out_of_fuel() {
-    let host = Host::new(Limits {
-        fuel: 10_000_000,
-        ..NO_LIMITS
-    });
-    let (instance, other) = (host.instance(), host.instance());
+fn a_module_that_hangs_around_a_call_runs_out_of_time_and_holds_up_nobody() {
+    let calls = || {
+        let text = vec![Val::String("Intro".to_owned())];
+        [
+            ("call", text),
+            ("ask", vec![]),
+            ("answer", vec![]),
+            ("again", vec![]),
+        ]
+    };
+    let host_functions = |linker: &mut Linker<InstanceState>| {
+        let mut gate = linker.instance(GATE)?;
+        gate.func_wrap("who-am-i", |_, ()| Ok(("com.alice.jingles".to_owned(),)))
+    };
+    let start = |time| {
+        let host = Host::new(Limits { time, ..NO_LIMITS });
+        let hangs = wat::parse_str(HANGS).unwrap();
+        let hangs = load(&host.runtime, hangs, host_functions).unwrap();
+        (host, hangs)
+    };
 
-    let result = run(&instance, "spin", vec![]);
+    let (host, hangs) = start(Duration::from_millis(100));
+    for (function, arguments) in calls() {
+        let instance = within_time(host.runtime.instantiate(&hangs, "a")).unwrap();
+        let result = run(&instance, function, arguments);
+        assert_eq!(
+            result.unwrap_err(),
+            CallError::Crashed(Crash::OutOfTime),
+            "{function}"
+        );
+        assert!(!instance.is_available());
+    }
 
-    assert_eq!(result.unwrap_err(), CallError::Crashed(Crash::OutOfFuel));
-    assert!(!instance.is_available());
-    assert_others_go_on(&host, &other);
+    let (host, hangs) = start(NO_LIMITS.time);
+    for (function, arguments) in calls() {
+        let instance = within_time(host.runtime.instantiate(&hangs, "a")).unwrap();
+        let hung = instance.call(COMMANDS, function, arguments);
+        assert_eq!(count(&host.instance()), Ok(1), "{function}");
+        drop(instance);
+        assert_eq!(within_time(hung).unwrap_err(), CallError::Unavailable);
+    }
 }
 
-/// Fuel and time are per call, so a module that runs for days doesn't use them up.
+/// The time is per call, so a module that runs for days doesn't use it up.
 #[test]
 fn every_call_gets_the_limits_again() {
-    let fill = || vec![Val::U32(1 << 20)];
-    let one_call = Limits {
-        fuel: 20_000_000,
-        ..NO_LIMITS
-    };
-    let host = Host::new(one_call);
+    let time = Duration::from_millis(500);
+    let host = Host::new(Limits { time, ..NO_LIMITS });
     let instance = host.instance();
+    let mut computed = Duration::ZERO;
 
-    for _ in 0..50 {
-        run(&instance, "fill", fill()).unwrap();
+    while computed < 2 * time {
+        let called = Instant::now();
+        run(&instance, "fill", vec![Val::U32(8 << 20)]).unwrap();
+        computed += called.elapsed();
     }
 }
 
@@ -1064,6 +1120,30 @@ fn a_module_that_needs_what_the_host_doesnt_have_is_refused() {
     }
 }
 
+const HANGS_AT_ITS_START: &str = "(component
+    (core module $m (func $start (loop br 0)) (start $start))
+    (core instance (instantiate $m)))";
+
+#[test]
+fn a_module_that_hangs_as_it_starts_holds_up_nobody() {
+    let host = Host::new(NO_LIMITS);
+    let other = host.instance();
+    let hangs = load_text(&host.runtime, HANGS_AT_ITS_START).unwrap();
+
+    let answer = within_time(async {
+        tokio::select! {
+            biased;
+            _ = host.runtime.instantiate(&hangs, "a") => panic!("it starts"),
+            answer = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                other.call(COMMANDS, "count", vec![]).await
+            } => answer,
+        }
+    });
+
+    assert!(matches!(answer, Ok(Some(Val::U32(1)))));
+}
+
 #[test]
 fn a_module_that_hangs_or_wants_too_much_as_it_starts_doesnt_start() {
     let runtime = start(Limits {
@@ -1079,12 +1159,7 @@ fn a_module_that_hangs_or_wants_too_much_as_it_starts_doesnt_start() {
         }
     };
 
-    let hangs = start(
-        "(component
-            (core module $m (func $start (loop br 0)) (start $start))
-            (core instance (instantiate $m)))",
-    );
-    assert_eq!(hangs, Crash::OutOfTime);
+    assert_eq!(start(HANGS_AT_ITS_START), Crash::OutOfTime);
 
     for greedy in [
         "(core module $m (memory 257)) (core instance (instantiate $m))",

@@ -105,6 +105,9 @@ impl Background {
                 let until = Instant::now() + Duration::from_millis(number(text).into());
                 while Instant::now() < until {}
             }
+            "never stop" => loop {
+                std::hint::spin_loop();
+            },
             "show" => messages::show(Kind::Info, text).map_err(failed)?,
             "warn the user" => messages::show(Kind::Warning, text).map_err(failed)?,
             "read a file" => return fs::read_to_string(text).map_err(failed),

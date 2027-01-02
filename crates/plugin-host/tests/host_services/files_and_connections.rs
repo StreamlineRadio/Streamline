@@ -573,14 +573,15 @@ fn an_instance_has_128_mib_of_memory() {
     rig.assert_goes_on("window-2");
 }
 
-/// The instances share one thread, so the one that computes also has to give the other its turns.
+/// The instances share one thread, so the one that computes also has to give the other its turns. The
+/// one that never stops is in a loop without calls.
 #[test]
 fn a_call_computes_for_10_seconds_at_most() {
     let rig = Rig::windows("com.alice.computes", &INSTANCES);
     let limit = Duration::from_secs(120);
 
     let started = Instant::now();
-    let too_long = rig.start("window-1", "compute", "100000");
+    let too_long = rig.start("window-1", "never stop", "");
     let long = rig.start("window-2", "compute", "4000");
 
     assert_eq!(rig.end(long, limit), ok(""));

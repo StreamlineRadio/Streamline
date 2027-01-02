@@ -6,18 +6,16 @@
 	interface Props {
 		/** `undefined` while the app has no audio engine. */
 		output: LocalOutputState | undefined;
-		/** The devices of the audio host, as of the last refresh. */
+		/** The devices of the audio host. */
 		devices: OutputDevice[];
 		/** Why the last pick failed, until the next one. */
 		pickFailure?: PickFailure | null;
 		/** A promise that rejects tells the window the device didn't open. */
 		onpick: (deviceId: string) => Promise<unknown>;
 		onvolume: (volume: number) => void;
-		/** The device list got the focus, so the devices are worth asking for again. */
-		onrefresh: () => void;
 	}
 
-	const { output, devices, pickFailure = null, onpick, onvolume, onrefresh }: Props = $props();
+	const { output, devices, pickFailure = null, onpick, onvolume }: Props = $props();
 
 	/** The value of the entry that stands for no device, or for one that is missing. */
 	const NO_DEVICE = '';
@@ -30,11 +28,22 @@
 		notSaved: m.local_output_pick_not_saved
 	};
 
-	const deviceLabel = $derived(output?.deviceName ?? output?.deviceId ?? '');
-	const isListed = $derived(devices.some((device) => device.id === output?.deviceId));
+	/**
+	 * What the list shows while its popup may be open. WebKit leaves an open popup as it was and
+	 * picks by place, so in a list that changed under it a click would pick another device.
+	 */
+	let held = $state.raw<Pick<Props, 'output' | 'devices'> | null>(null);
+	let popupTookFocus = false;
+	let selectElement: HTMLSelectElement;
+	const list = $derived(held ?? { output, devices });
+
+	const deviceLabel = $derived(list.output?.deviceName ?? list.output?.deviceId ?? '');
+	const isListed = $derived(list.devices.some((device) => device.id === list.output?.deviceId));
 	/** A missing device gets an entry of its own, so picking it again once it is back is a change. */
 	const selected = $derived(
-		output?.status === 'open' && output.deviceId !== null ? output.deviceId : NO_DEVICE
+		list.output?.status === 'open' && list.output.deviceId !== null
+			? list.output.deviceId
+			: NO_DEVICE
 	);
 	const statusText = $derived(
 		!output
@@ -60,33 +69,70 @@
 				})
 	);
 
-	function pick(list: HTMLSelectElement) {
-		onpick(list.value).catch(() => {
-			list.value = selected;
+	function hold() {
+		held = { output, devices };
+		popupTookFocus = false;
+	}
+
+	function release() {
+		held = null;
+	}
+
+	/** After a key or when the focus goes. The popup has the focus while it is open. */
+	function releaseWithoutPopup() {
+		if (document.hasFocus()) release();
+	}
+
+	/**
+	 * Chromium leaves the focus where it is, and says nothing of a click that closes the popup. The
+	 * page hears of the mouse again after that.
+	 */
+	function releaseClosed() {
+		if (held && CSS.supports('selector(:open)') && !selectElement.matches(':open')) release();
+	}
+
+	function pick(select: HTMLSelectElement) {
+		onpick(select.value).catch(() => {
+			select.value = selected;
 		});
+		release();
 	}
 </script>
+
+<svelte:window
+	onblur={() => (popupTookFocus = true)}
+	onfocus={() => {
+		if (popupTookFocus) release();
+	}}
+	onpointermove={releaseClosed}
+/>
 
 <div class="flex h-full flex-col gap-2 overflow-y-auto p-3" data-local-output>
 	<label class="flex flex-col gap-1">
 		<span class="form-field-label">{m.local_output_device()}</span>
 		<select
+			bind:this={selectElement}
 			class="form-input truncate"
 			value={selected}
-			disabled={!output || (devices.length === 0 && output.status !== 'open')}
-			onfocus={onrefresh}
+			disabled={!list.output || (list.devices.length === 0 && list.output.status !== 'open')}
+			onmousedown={(event) => {
+				if (event.button === 0) hold();
+			}}
+			onkeydown={hold}
+			onkeyup={releaseWithoutPopup}
+			onblur={releaseWithoutPopup}
 			onchange={(event) => pick(event.currentTarget)}
 		>
-			{#if output?.status === 'missing'}
+			{#if list.output?.status === 'missing'}
 				<option value={NO_DEVICE} disabled>
 					{m.local_output_device_missing({ device: deviceLabel })}
 				</option>
-			{:else if output?.status === 'open' && !isListed}
-				<option value={output.deviceId}>{deviceLabel}</option>
-			{:else if output?.status !== 'open'}
+			{:else if list.output?.status === 'open' && !isListed}
+				<option value={list.output.deviceId}>{deviceLabel}</option>
+			{:else if list.output?.status !== 'open'}
 				<option value={NO_DEVICE} disabled>{m.local_output_device_none()}</option>
 			{/if}
-			{#each devices as device (device.id)}
+			{#each list.devices as device (device.id)}
 				<option value={device.id}>
 					{device.isDefault ? m.local_output_device_default({ device: device.name }) : device.name}
 				</option>

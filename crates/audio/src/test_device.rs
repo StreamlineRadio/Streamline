@@ -1,22 +1,25 @@
-//! An output device for tests, without sound. It goes through cpal like a real one and calls back
-//! on a thread of its own, faster than real time. It reports errors there, as ALSA does: that it
-//! got no real-time priority, before the first callback, and now and then a backend error.
+//! Devices for tests, without sound: an output, and a microphone. They go through cpal like real
+//! ones and call back on a thread of their own, faster than real time. They report errors there, as
+//! ALSA does: that they got no real-time priority, before the first callback, and now and then a
+//! backend error. As on PipeWire, a stream that closes reports that its device is gone.
 
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use cpal::platform::CustomDevice;
-use cpal::traits::{DeviceTrait, StreamTrait};
+use cpal::platform::{CustomDevice, CustomHost};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     ChannelCount, Data, DeviceDescription, DeviceDescriptionBuilder, DeviceId, Error, ErrorKind,
-    FrameCount, HostId, InputCallbackInfo, OutputCallbackInfo, OutputStreamTimestamp, SampleFormat,
-    StreamConfig, StreamInstant, SupportedBufferSize, SupportedStreamConfig,
-    SupportedStreamConfigRange,
+    FrameCount, HostId, InputCallbackInfo, InputStreamTimestamp, OutputCallbackInfo,
+    OutputStreamTimestamp, SampleFormat, StreamConfig, StreamInstant, SupportedBufferSize,
+    SupportedStreamConfig, SupportedStreamConfigRange,
 };
 
+use crate::device_list::{DeviceList, Listing};
+use crate::open_devices::OPEN_DEVICES;
 use crate::{BLOCK_FRAMES, CHANNELS, SAMPLE_RATE};
 
 pub const DEVICE_THREAD: &str = "silent-device";
@@ -30,13 +33,90 @@ pub fn silent_device(name: &'static str) -> cpal::Device {
 /// A device that says it is on `host`. Only on `HostId::Custom` does it ask for real-time
 /// priority, and it is always refused.
 pub fn silent_device_on(host: HostId, name: &'static str) -> cpal::Device {
-    CustomDevice::from_device(SilentDevice { host, name }).into()
+    CustomDevice::from_device(SilentDevice {
+        host,
+        name,
+        microphone: None,
+        leaves: false,
+    })
+    .into()
+}
+
+/// A device that only records, with these channels and at this rate and no other. What it records
+/// is `microphone_sample` of each channel.
+pub fn microphone(name: &'static str, channels: ChannelCount, sample_rate: u32) -> cpal::Device {
+    CustomDevice::from_device(SilentDevice {
+        host: HostId::Custom,
+        name,
+        microphone: Some((channels, sample_rate)),
+        leaves: false,
+    })
+    .into()
+}
+
+/// A microphone that is unplugged while its stream opens. Its host is the one of `leave`.
+pub(crate) fn microphone_that_leaves(name: &'static str) -> cpal::Device {
+    CustomDevice::from_device(SilentDevice {
+        host: cpal::ALL_HOSTS[0],
+        name,
+        microphone: Some((1, SAMPLE_RATE)),
+        leaves: true,
+    })
+    .into()
+}
+
+/// The first host has no device any more.
+pub(crate) fn leave() {
+    let listing = Listing {
+        host: cpal::ALL_HOSTS[0],
+        present: Vec::new(),
+        recorded: None,
+        devices: DeviceList::default(),
+    };
+    OPEN_DEVICES.lose_gone(&listing, Instant::now() + Duration::from_secs(1));
+}
+
+/// A host with these devices. The first that plays and the first that records are the defaults.
+pub fn host_with(devices: Vec<cpal::Device>) -> cpal::Host {
+    CustomHost::from_host(SilentHost(devices)).into()
+}
+
+struct SilentHost(Vec<cpal::Device>);
+
+impl HostTrait for SilentHost {
+    type Devices = std::vec::IntoIter<cpal::Device>;
+    type Device = cpal::Device;
+
+    fn is_available() -> bool {
+        true
+    }
+
+    fn devices(&self) -> Result<Self::Devices, Error> {
+        Ok(self.0.clone().into_iter())
+    }
+
+    fn default_input_device(&self) -> Option<cpal::Device> {
+        self.input_devices().ok()?.next()
+    }
+
+    fn default_output_device(&self) -> Option<cpal::Device> {
+        self.output_devices().ok()?.next()
+    }
+}
+
+/// Every channel of a microphone records a value of its own.
+pub fn microphone_sample(channel: usize) -> f32 {
+    (channel + 1) as f32 / 16.0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SilentDevice {
     host: HostId,
     name: &'static str,
+    /// The channels and the rate, for a microphone.
+    microphone: Option<(ChannelCount, u32)>,
+    /// Whether it is unplugged while its stream opens.
+    leaves: bool,
 }
 
 impl fmt::Display for SilentDevice {
@@ -46,8 +126,8 @@ impl fmt::Display for SilentDevice {
 }
 
 impl DeviceTrait for SilentDevice {
-    type SupportedInputConfigs = std::iter::Empty<SupportedStreamConfigRange>;
-    type SupportedOutputConfigs = std::iter::Once<SupportedStreamConfigRange>;
+    type SupportedInputConfigs = std::option::IntoIter<SupportedStreamConfigRange>;
+    type SupportedOutputConfigs = std::option::IntoIter<SupportedStreamConfigRange>;
     type Stream = SilentStream;
 
     fn description(&self) -> Result<DeviceDescription, Error> {
@@ -59,21 +139,38 @@ impl DeviceTrait for SilentDevice {
     }
 
     fn supported_input_configs(&self) -> Result<Self::SupportedInputConfigs, Error> {
-        Ok(std::iter::empty())
+        let range = |(channels, sample_rate)| {
+            SupportedStreamConfigRange::new(
+                channels,
+                sample_rate,
+                sample_rate,
+                SupportedBufferSize::Unknown,
+                SampleFormat::F32,
+            )
+        };
+        Ok(self.microphone.map(range).into_iter())
     }
 
     fn supported_output_configs(&self) -> Result<Self::SupportedOutputConfigs, Error> {
-        Ok(std::iter::once(SupportedStreamConfigRange::new(
+        let range = SupportedStreamConfigRange::new(
             CHANNELS as ChannelCount,
             SAMPLE_RATE,
             SAMPLE_RATE,
             SupportedBufferSize::Unknown,
             SampleFormat::F32,
-        )))
+        );
+        Ok(self.microphone.is_none().then_some(range).into_iter())
     }
 
     fn default_input_config(&self) -> Result<SupportedStreamConfig, Error> {
-        Err(ErrorKind::UnsupportedConfig.into())
+        let (channels, sample_rate) = self.microphone.ok_or(ErrorKind::UnsupportedConfig)?;
+        let buffer_size = SupportedBufferSize::Unknown;
+        Ok(SupportedStreamConfig::new(
+            channels,
+            sample_rate,
+            buffer_size,
+            SampleFormat::F32,
+        ))
     }
 
     fn default_output_config(&self) -> Result<SupportedStreamConfig, Error> {
@@ -82,17 +179,29 @@ impl DeviceTrait for SilentDevice {
 
     fn build_input_stream_raw<D, E>(
         &self,
-        _config: StreamConfig,
+        config: StreamConfig,
         _sample_format: SampleFormat,
-        _data_callback: D,
-        _error_callback: E,
+        mut data_callback: D,
+        error_callback: E,
         _timeout: Option<Duration>,
     ) -> Result<Self::Stream, Error>
     where
         D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
-        Err(ErrorKind::UnsupportedConfig.into())
+        if self.leaves {
+            leave();
+        }
+        let mut buffer: Vec<f32> = (0..BLOCK_FRAMES)
+            .flat_map(|_frame| (0..usize::from(config.channels)).map(microphone_sample))
+            .collect();
+        let info = InputCallbackInfo::new(InputStreamTimestamp {
+            callback: StreamInstant::ZERO,
+            capture: StreamInstant::ZERO,
+        });
+        Ok(self.call_back(error_callback, move || {
+            data_callback(&data_of(&mut buffer), &info);
+        }))
     }
 
     fn build_output_stream_raw<D, E>(
@@ -100,45 +209,58 @@ impl DeviceTrait for SilentDevice {
         _config: StreamConfig,
         _sample_format: SampleFormat,
         mut data_callback: D,
-        mut error_callback: E,
+        error_callback: E,
         _timeout: Option<Duration>,
     ) -> Result<Self::Stream, Error>
     where
         D: FnMut(&mut Data, &OutputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
+        let mut buffer = [0.0_f32; BLOCK_FRAMES * CHANNELS];
+        let info = OutputCallbackInfo::new(OutputStreamTimestamp {
+            callback: StreamInstant::ZERO,
+            playback: StreamInstant::ZERO,
+        });
+        Ok(self.call_back(error_callback, move || {
+            data_callback(&mut data_of(&mut buffer), &info);
+        }))
+    }
+}
+
+impl SilentDevice {
+    /// Runs `callback` on a thread of the device until the stream is dropped.
+    fn call_back(
+        &self,
+        mut error_callback: impl FnMut(Error) + Send + 'static,
+        mut callback: impl FnMut() + Send + 'static,
+    ) -> SilentStream {
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = Arc::clone(&running);
         let asks_for_realtime = self.host == HostId::Custom;
         let thread = thread::Builder::new()
             .name(DEVICE_THREAD.into())
             .spawn(move || {
-                let mut buffer = [0.0_f32; BLOCK_FRAMES * CHANNELS];
-                let info = OutputCallbackInfo::new(OutputStreamTimestamp {
-                    callback: StreamInstant::ZERO,
-                    playback: StreamInstant::ZERO,
-                });
                 if asks_for_realtime {
                     let message = "no real-time priority for a test";
                     error_callback(Error::with_message(ErrorKind::RealtimeDenied, message));
                 }
-                for callback in 1.. {
+                for count in 1.. {
                     if !thread_running.load(Ordering::Relaxed) {
-                        return;
+                        return error_callback(ErrorKind::DeviceNotAvailable.into());
                     }
-                    data_callback(&mut data_of(&mut buffer), &info);
-                    if callback % CALLBACKS_PER_ERROR == 0 {
-                        let message = format!("error after callback {callback}");
+                    callback();
+                    if count % CALLBACKS_PER_ERROR == 0 {
+                        let message = format!("error after callback {count}");
                         error_callback(Error::with_message(ErrorKind::BackendError, message));
                     }
                     thread::sleep(Duration::from_millis(2));
                 }
             })
             .unwrap();
-        Ok(SilentStream {
+        SilentStream {
             running,
             thread: Some(thread),
-        })
+        }
     }
 }
 

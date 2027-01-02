@@ -34,6 +34,13 @@ cpal = { version = "0.18.2", features = ["pipewire", "pulseaudio", "realtime-dbu
 libc = "0.2"
 # The bindings cpal uses, to read the default sink from PipeWire's metadata (SPK-02).
 pipewire = { version = "0.10.1", features = ["v0_3_53"] }
+# The client cpal uses, to ask PulseAudio where our own streams are.
+pulseaudio = "0.3.2"
+
+# macOS has to be asked whether it lets the app use the microphone.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 
 [dev-dependencies]
 # Lets a test open a device of its own, without sound.

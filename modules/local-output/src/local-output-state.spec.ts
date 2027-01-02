@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readLocalOutputState, readPickFailure } from './local-output-state';
+import { readLocalOutputState, readOutputDevices, readPickFailure } from './local-output-state';
 
 describe('readLocalOutputState', () => {
 	it('is undefined until the host has published the output', () => {
@@ -29,6 +29,30 @@ describe('readLocalOutputState', () => {
 			status: 'none',
 			volume: 1
 		});
+	});
+});
+
+describe('readOutputDevices', () => {
+	it('has no devices until the host has published them', () => {
+		expect(readOutputDevices(undefined)).toEqual([]);
+	});
+
+	it('reads the devices to play on, in the order of the host', () => {
+		const speakers = { id: 'pipewire:speakers', name: 'Speakers', isDefault: false };
+		const headset = { id: 'pipewire:headset', name: 'Headset', isDefault: true };
+
+		expect(
+			readOutputDevices({
+				outputs: [speakers, headset],
+				inputs: [{ id: 'pipewire:microphone', name: 'Microphone', isDefault: true, channels: 1 }]
+			})
+		).toEqual([speakers, headset]);
+	});
+
+	it('leaves out what has no id, and names a device without a name by its id', () => {
+		expect(
+			readOutputDevices({ outputs: [null, { name: 'Speakers' }, { id: 'alsa:hw:0,0' }] })
+		).toEqual([{ id: 'alsa:hw:0,0', name: 'alsa:hw:0,0', isDefault: false }]);
 	});
 });
 

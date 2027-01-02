@@ -56,6 +56,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use streamline_audio::backend::Backend;
+use streamline_audio::device_watch::DeviceWatch;
 #[cfg(debug_assertions)]
 use streamline_broadcast::audio::AudioEngine;
 use streamline_broadcast::audio::{self, RunningEngine};
@@ -270,6 +271,11 @@ fn main() {
         &toasts,
         &health,
     );
+    let device_watch = Arc::new(DeviceWatch::start(
+        Backend::from_env().unwrap_or(Backend::Null),
+        settings.audio_host().expect("the settings load"),
+        Arc::clone(&store),
+    ));
     let audio_engine = running_engine.as_deref().cloned();
     stop_audio_at_quit(&lifecycle, running_engine);
     if let Some(audio_engine) = &audio_engine {
@@ -426,6 +432,7 @@ fn main() {
         .manage(secrets)
         .manage(encoders)
         .manage(audio_engine)
+        .manage(device_watch)
         .manage(encoder_configs)
         .manage(decks)
         .manage(dropped_files)

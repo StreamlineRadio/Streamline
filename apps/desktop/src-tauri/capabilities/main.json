@@ -37,7 +37,6 @@
 		"allow-layout-import",
 		"allow-window-defaults",
 		"allow-window-defaults-merge",
-		"allow-output-devices",
 		"allow-output-select",
 		"allow-output-set-volume",
 		"allow-library-page",

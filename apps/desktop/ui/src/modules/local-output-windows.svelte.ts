@@ -1,70 +1,56 @@
 import {
+	AUDIO_DEVICES_INTERFACE,
 	LOCAL_OUTPUT_INTERFACE,
 	readLocalOutputState,
+	readOutputDevices,
 	readPickFailure,
 	type LocalOutputState,
 	type OutputDevice,
 	type PickFailure
 } from '@streamline/module-local-output';
-import { untrack } from 'svelte';
 import { commands } from '../lib/bindings';
 import type { HostStore } from '../lib/store.svelte';
 
 /** Inc 1 has one output, which every Local Output window shows. */
 const LOCAL_OUTPUT_INSTANCE = 'local-output';
+const AUDIO_DEVICES_INSTANCE = 'audio-devices';
 
 /**
  * What every Local Output window shows alike: the output, the devices of the audio host and why
  * the last pick failed. The app makes one and gives it to all windows, so a change from one shows
- * in the others, and a device change lists the devices once.
+ * in the others.
  */
 export class LocalOutputWindows {
-	devices = $state<OutputDevice[]>([]);
 	pickFailure = $state<PickFailure | null>(null);
 	/** `undefined` while the app has no audio engine. */
 	readonly output: LocalOutputState | undefined;
+	readonly devices: OutputDevice[];
 	#deviceId: string | null | undefined;
 	#status: LocalOutputState['status'] | undefined;
-	#devicesAsked = 0;
-	#devicesTaken = 0;
 	#stopWatching: () => void;
 
 	constructor(store: HostStore) {
 		this.output = $derived(
 			readLocalOutputState(store.state(LOCAL_OUTPUT_INSTANCE, LOCAL_OUTPUT_INTERFACE))
 		);
+		this.devices = $derived(
+			readOutputDevices(store.state(AUDIO_DEVICES_INSTANCE, AUDIO_DEVICES_INTERFACE))
+		);
 		this.#deviceId = $derived(this.output?.deviceId);
 		this.#status = $derived(this.output?.status);
-		// The host has new devices to list after a device change or a new audio host, and an
-		// earlier failure is no longer the news. A new volume is neither.
+		// After a device change, an earlier failure is no longer the news. A new volume is no such
+		// change.
 		this.#stopWatching = $effect.root(() => {
 			$effect(() => {
-				if (this.#status === undefined) return;
+				void this.#status;
 				void this.#deviceId;
-				untrack(() => {
-					this.pickFailure = null;
-					this.refresh();
-				});
+				this.pickFailure = null;
 			});
 		});
 	}
 
 	destroy() {
 		this.#stopWatching();
-	}
-
-	/** An answer older than the one already taken is dropped, so a slow list never undoes a newer one. */
-	refresh() {
-		if (!this.output) return;
-		const asked = ++this.#devicesAsked;
-		commands
-			.outputDevices()
-			.then((listed) => {
-				if (asked < this.#devicesTaken) return;
-				this.#devicesTaken = asked;
-				this.devices = listed;
-			})
-			.catch((err) => console.warn('cannot list the output devices', err));
 	}
 
 	/** Rejects when the device did not open. */

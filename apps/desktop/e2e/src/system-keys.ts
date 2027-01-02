@@ -5,9 +5,12 @@ import { promisify } from 'node:util';
 /** The largest coordinate of X11, which stops at the edge of the screen. */
 const FARTHEST = '32767';
 
-async function xdotool(args: string[], display = process.env.DISPLAY): Promise<void> {
+async function xdotool(args: string[], display = process.env.DISPLAY): Promise<string> {
 	try {
-		await promisify(execFile)('xdotool', args, { env: { ...process.env, DISPLAY: display } });
+		const { stdout } = await promisify(execFile)('xdotool', args, {
+			env: { ...process.env, DISPLAY: display }
+		});
+		return stdout;
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
 		throw new Error(
@@ -44,6 +47,36 @@ export async function whileShiftIsHeld(action: () => Promise<unknown>): Promise<
 	}
 }
 
+/** The windows of a program on the display, with its popups. The oldest is first. */
+export async function systemWindows(processId: number): Promise<string[]> {
+	const windowIds = await xdotool([
+		'search',
+		'--all',
+		'--onlyvisible',
+		'--pid',
+		String(processId),
+		''
+	]);
+	return windowIds.split('\n').filter(Boolean);
+}
+
+/**
+ * Clicks in a window with the mouse of the display, which also reaches what the page can't draw
+ * itself. The window comes to the front for it.
+ */
+export async function clickSystemMouse(
+	windowId: string,
+	{ x, y }: { x: number; y: number }
+): Promise<void> {
+	const place = [Math.round(x), Math.round(y)].map(String);
+	await xdotool(['windowraise', windowId]);
+	await xdotool(['mousemove', '--window', windowId, ...place, 'click', '1']);
+}
+
+export async function pressSystemKeys(...keys: string[]): Promise<void> {
+	await xdotool(['key', ...keys]);
+}
+
 export interface Display {
 	/** For the app: X11, also when this runs under Wayland. */
 	environment: Record<string, string>;
@@ -72,7 +105,7 @@ export async function startDisplay(): Promise<Display> {
 	const display = `:${String(displayNumber).trim()}`;
 	return {
 		environment: { DISPLAY: display, GDK_BACKEND: 'x11' },
-		useMouse: (...commands) => xdotool(commands.map(String), display),
+		useMouse: async (...commands) => void (await xdotool(commands.map(String), display)),
 		stop: () => server.kill()
 	};
 }

@@ -1,23 +1,14 @@
-//! The commands of the Local Output: they list the devices, pick one and set the volume.
+//! The commands of the Local Output: they pick a device and set the volume. The devices are in the
+//! store, see `DeviceWatch`.
 
 use std::sync::Arc;
 
 use streamline_broadcast::audio::AudioEngine;
-use streamline_broadcast::local_output::{self, OutputDeviceView, OutputError};
+use streamline_broadcast::local_output::{self, OutputError};
 use streamline_core::settings::Settings;
 use tauri::State;
 
-/// The output devices of the audio host in use. The null backend has none. Call it again to
-/// refresh: the host tells nobody when a device comes or goes.
-#[tauri::command]
-pub async fn output_devices(
-    audio_engine: State<'_, Option<Arc<AudioEngine>>>,
-) -> Result<Vec<OutputDeviceView>, OutputError> {
-    let audio_engine = engine(&audio_engine)?;
-    blocking(move || local_output::list_devices(&audio_engine)).await
-}
-
-/// Plays the output on the device with this id, from `output_devices`, and makes it the clock.
+/// Plays the output on the device with this id, from the devices in the store, and makes it the clock.
 /// The next start opens it again. When it doesn't open, the output stays as it was.
 #[tauri::command]
 pub async fn output_select(
@@ -46,7 +37,7 @@ fn engine(
     audio_engine.inner().clone().ok_or(OutputError::NoEngine)
 }
 
-/// Listing and opening devices wait on the audio host.
+/// Opening a device waits on the audio host.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tauri::async_runtime::spawn_blocking(work)
         .await
@@ -57,6 +48,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 mod tests {
     use serde_json::{Value, json};
     use streamline_audio::backend::Backend;
+    use streamline_audio::device_list::list_devices;
     use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::local_output::{INSTANCE, INTERFACE};
     use streamline_broadcast::test_host::{null_engine, snapshot_entry};
@@ -147,17 +139,15 @@ mod tests {
     }
 
     #[test]
-    fn the_null_backend_lists_no_devices_and_opens_none() {
+    fn the_null_backend_opens_no_device() {
         let app = null_engine_app();
 
-        let devices = invoke(&app.window, "output_devices", json!({}));
         let picked = invoke(
             &app.window,
             "output_select",
             json!({"deviceId": "pipewire:headphones"}),
         );
 
-        assert_eq!(devices, json!([]));
         assert_eq!(
             picked,
             json!({"kind": "failed", "message": "the null backend has no output devices"})
@@ -171,7 +161,6 @@ mod tests {
         let app = app_with(|_, _| None);
 
         for (command, args) in [
-            ("output_devices", json!({})),
             ("output_select", json!({"deviceId": "pipewire:headphones"})),
             ("output_set_volume", json!({"volume": 0.5})),
         ] {
@@ -232,28 +221,26 @@ mod tests {
             invoke(&app.window, "output_set_volume", json!({"volume": 0.0})),
             Value::Null
         );
-        let devices = invoke(&app.window, "output_devices", json!({}));
-        let default = devices
-            .as_array()
+        let default = list_devices(Backend::Device, AudioHost::Auto)
             .unwrap()
-            .iter()
-            .find(|device| device["isDefault"] == true)
-            .expect("a default device")
-            .clone();
+            .outputs
+            .into_iter()
+            .find(|device| device.is_default)
+            .expect("a default device");
 
         let picked = invoke(
             &app.window,
             "output_select",
-            json!({"deviceId": default["id"]}),
+            json!({"deviceId": default.id}),
         );
 
         assert_eq!(picked, Value::Null);
         assert_eq!(app.state()["status"], "open");
-        assert_eq!(app.state()["deviceId"], default["id"]);
-        assert_eq!(app.state()["deviceName"], default["name"]);
+        assert_eq!(app.state()["deviceId"], default.id);
+        assert_eq!(app.state()["deviceName"], default.name);
         assert_eq!(
             app.settings.audio_output_device().unwrap().as_deref(),
-            default["id"].as_str()
+            Some(default.id.as_str())
         );
     }
 }

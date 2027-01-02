@@ -1,7 +1,7 @@
 //! The Local Output (OUT-01): the device the engine's out plays on, which in Inc 1 is also the
 //! engine's clock. Its state is the `local-output` instance of `streamline:local-output@1`, which
-//! every Local Output window shows: Inc 1 has one output. The functions here list the devices, pick
-//! one and set the volume.
+//! every Local Output window shows: Inc 1 has one output. The functions here pick the device and set
+//! the volume.
 
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use specta::Type;
 use streamline_audio::clock::ClockState;
-use streamline_audio::device::{DeviceError, OutputDevice};
+use streamline_audio::device::DeviceError;
 use streamline_audio::sink::{OutputVolume, SinkError};
 use streamline_core::lifecycle::ShutdownStage;
 use streamline_core::settings::{Settings, SettingsError};
@@ -369,26 +369,6 @@ impl VolumeToStore {
 }
 
 #[derive(Debug, PartialEq, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub struct OutputDeviceView {
-    /// Pass it to `output_select`.
-    pub id: String,
-    pub name: String,
-    /// The device the output opens when none was picked.
-    pub is_default: bool,
-}
-
-impl From<OutputDevice> for OutputDeviceView {
-    fn from(device: OutputDevice) -> Self {
-        Self {
-            id: device.id,
-            name: device.name,
-            is_default: device.is_default,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Serialize, Type)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -430,22 +410,11 @@ impl From<SinkError> for OutputError {
     }
 }
 
-/// The output devices of the audio host in use. The null backend has none. It waits on the host.
-pub fn list_devices(audio_engine: &AudioEngine) -> Result<Vec<OutputDeviceView>, OutputError> {
-    let devices = audio_engine.output_devices().map_err(|err| {
-        tracing::warn!(%err, "the output devices could not be listed");
-        OutputError::Failed {
-            message: err.to_string(),
-        }
-    })?;
-    Ok(devices.into_iter().map(OutputDeviceView::from).collect())
-}
-
 /// Held from opening a picked device until it is stored, so two quick picks are stored in the
 /// order they opened.
 static OUTPUT_PICK: Mutex<()> = Mutex::new(());
 
-/// Plays the output on the device with this id, from `list_devices`, and makes it the clock.
+/// Plays the output on the device with this id, from the list in the store, and makes it the clock.
 /// The next start opens it again. When it doesn't open, the output stays as it was. It waits on
 /// the audio host.
 pub fn pick_device(

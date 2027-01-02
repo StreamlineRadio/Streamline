@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use streamline_audio::backend::Backend;
 use streamline_audio::block_ring::{BlockReader, block_ring};
 use streamline_audio::clock::{ClockSource, ClockState};
-use streamline_audio::device::list_output_devices;
+use streamline_audio::device_list::list_devices;
 use streamline_audio::engine::Engine;
 use streamline_audio::graph::{GraphBuilder, Node};
 use streamline_audio::levels::level_ring;
@@ -116,7 +116,9 @@ fn between_callbacks<T>(clock: &ClockState, mut read: impl FnMut() -> T) -> (u64
 #[test]
 #[ignore = "needs an audio device: run with --ignored --nocapture"]
 fn real_device_list_has_ids_names_and_one_default() {
-    let devices = list_output_devices(Backend::Device, chosen_host()).unwrap();
+    let devices = list_devices(Backend::Device, chosen_host())
+        .unwrap()
+        .outputs;
     for device in &devices {
         println!(
             "{}  {:?}{}",
@@ -133,8 +135,9 @@ fn real_device_list_has_ids_names_and_one_default() {
     ids.dedup();
     assert_eq!(ids.len(), devices.len(), "duplicate device ids");
 
-    let refreshed: Vec<_> = list_output_devices(Backend::Device, chosen_host())
+    let refreshed: Vec<_> = list_devices(Backend::Device, chosen_host())
         .unwrap()
+        .outputs
         .into_iter()
         .map(|device| device.id)
         .collect();
@@ -157,7 +160,9 @@ fn real_device_without_a_stored_id_opens_the_listed_default() {
     sink.open(chosen_host(), None).unwrap();
 
     let open_id = sink.device_id().unwrap().to_owned();
-    let devices = list_output_devices(Backend::Device, chosen_host()).unwrap();
+    let devices = list_devices(Backend::Device, chosen_host())
+        .unwrap()
+        .outputs;
     let default_id = devices
         .iter()
         .find(|device| device.is_default)
@@ -236,7 +241,10 @@ fn real_device_missing_id_fails_and_leaves_the_open_one_playing() {
     wait_for_device_clock(&setup.clock);
     let blocks_before = setup.engine.stats().blocks;
 
-    let listed_id = &list_output_devices(Backend::Device, chosen_host()).unwrap()[0].id;
+    let listed_id = &list_devices(Backend::Device, chosen_host())
+        .unwrap()
+        .outputs[0]
+        .id;
     let error = sink
         .open(chosen_host(), Some(&format!("{listed_id}-missing")))
         .err();

@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use streamline_audio::device_watch::DeviceWatch;
 use streamline_broadcast::audio::{self, AudioEngine};
 use streamline_core::settings::{AudioHost, SettingKey, SettingValue, Settings, SettingsError};
 use streamline_core::toasts::Toasts;
@@ -21,23 +22,27 @@ pub async fn settings_get(
 
 /// Stores the value and publishes it to the store. A value outside the key's range is refused,
 /// and so is `secrets.fileFallback`, which only `secret_choose_fallback` changes. A new
-/// `audio.host` reopens the output on that host once it is stored.
+/// `audio.host` lists the devices of that host and reopens the output on it once it is stored.
 #[tauri::command]
 pub async fn settings_set(
     settings: State<'_, Arc<Settings>>,
     audio_engine: State<'_, Option<Arc<AudioEngine>>>,
+    device_watch: State<'_, Arc<DeviceWatch>>,
     toasts: State<'_, Arc<Toasts>>,
     key: SettingKey,
     value: SettingValue,
 ) -> Result<(), SettingsError> {
     let settings = Arc::clone(&settings);
     let audio_engine = audio_engine.inner().clone();
+    let device_watch = Arc::clone(&device_watch);
     let toasts = Arc::clone(&toasts);
     blocking(move || {
         if key != SettingKey::AudioHost {
             return settings.set(key, value);
         }
         change_audio_host(&settings, value, |host| {
+            // First, since the output can wait long for a device.
+            device_watch.set_host(host);
             audio::change_host(audio_engine.as_deref(), &toasts, host);
         })
     })
@@ -85,6 +90,7 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::{Value, json};
+    use streamline_audio::backend::Backend;
     use streamline_broadcast::audio::RunningEngine;
     use streamline_broadcast::test_host::null_engine;
     use streamline_core::settings::AudioHost;
@@ -129,6 +135,11 @@ mod tests {
         let app = mock_builder()
             .manage(open_settings(dir))
             .manage(audio_engine)
+            .manage(Arc::new(DeviceWatch::start(
+                Backend::Null,
+                AudioHost::Auto,
+                Arc::new(Store::new(1)),
+            )))
             .manage(toasts)
             .invoke_handler(crate::ipc::builder::<MockRuntime>().invoke_handler())
             .build(mock_context(tauri::test::noop_assets()))

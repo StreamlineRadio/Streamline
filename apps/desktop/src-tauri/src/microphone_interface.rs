@@ -293,7 +293,7 @@ mod tests {
             "{wrong:?}"
         );
         studio.devices.stand_still("desk", true);
-        studio.wait_until("gone", |mic| mic["status"] == "missing");
+        studio.wait_until("closed", |mic| mic["channelCount"] == Value::Null);
         let silent = studio.send(PLUGIN, "pttDown", json!({}));
         let reason = "noDevice".to_owned();
         assert_eq!(silent, Err(CommandError::Failed { reason }));

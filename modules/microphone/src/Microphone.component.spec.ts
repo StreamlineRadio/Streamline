@@ -17,6 +17,8 @@ const open: MicrophoneState = {
 const held = { ...open, isLive: true };
 const locked = { ...held, isLocked: true };
 const missing = { ...open, status: 'missing' as const, channelCount: null };
+/** Its device stands still, and is still open. */
+const stalled = { ...open, status: 'missing' as const };
 
 const devices = [
 	{ id: 'pipewire:desk', name: 'Desk microphone', isDefault: true },
@@ -209,6 +211,15 @@ describe('The talk button', () => {
 		expect(ontalk).not.toHaveBeenCalled();
 	});
 
+	it('talks in the moment that the microphone stands still too', async () => {
+		renderWindow({ microphone: stalled });
+
+		expect(talkButton()).toHaveAttribute('aria-disabled', 'false');
+		await press();
+
+		expect(ontalk.mock.calls).toEqual([[true]]);
+	});
+
 	it('has a ring around it while live that takes no clicks', async () => {
 		const { rerender } = renderWindow();
 		expect(screen.queryByTestId('microphone-ping')).toBeNull();
@@ -243,6 +254,16 @@ describe('The lock', () => {
 		expect(screen.getByRole('button', { name: /^Stay live/ })).toBeDisabled();
 	});
 
+	it('can be turned on in the moment that the microphone stands still', async () => {
+		renderWindow({ microphone: stalled });
+		const lock = screen.getByRole('button', { name: /^Stay live/ });
+		expect(lock).toBeEnabled();
+
+		await fireEvent.click(lock);
+
+		expect(onlock).toHaveBeenCalledExactlyOnceWith(true);
+	});
+
 	it('can be turned off in the moment that the microphone goes', () => {
 		renderWindow({ microphone: { ...locked, status: 'missing' } });
 
@@ -260,6 +281,7 @@ describe('The status', () => {
 		['Opening the microphone.', { microphone: { ...open, status: 'opening' } }],
 		['Microphone missing.', { microphone: missing, devices: [] }],
 		["Doesn't open. Another window may use it.", { microphone: missing }],
+		['Microphone missing.', { microphone: stalled }],
 		['Live, but the microphone is missing.', { microphone: { ...missing, isLive: true } }],
 		['No microphone.', { microphone: noDevice, devices: [] }],
 		['No access to the microphone.', { microphone: { ...open, status: 'denied' } }],

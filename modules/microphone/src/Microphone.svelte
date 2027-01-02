@@ -80,7 +80,11 @@
 	const isLive = $derived(microphone?.isLive === true);
 	const isLocked = $derived(microphone?.isLocked === true);
 	const isDenied = $derived(microphone?.status === 'denied');
-	const canTalk = $derived(microphone?.status === 'open' || microphone?.status === 'opening');
+	/** Its device gives nothing, but is still open. The host gives it a second before it closes it. */
+	const isStalled = $derived(microphone?.status === 'missing' && microphone.channelCount !== null);
+	const canTalk = $derived(
+		microphone?.status === 'open' || microphone?.status === 'opening' || isStalled
+	);
 
 	const unheardTexts: Record<Unheard, () => string> = {
 		closed: m.microphone_unheard_closed,
@@ -92,7 +96,7 @@
 		if (microphone.status === 'denied') return m.microphone_status_denied();
 		if (microphone.status === 'missing') {
 			if (isLive) return m.microphone_status_missing_live();
-			if (listedDevice(microphone, devices)) return m.microphone_status_unopened();
+			if (!isStalled && listedDevice(microphone, devices)) return m.microphone_status_unopened();
 			return microphone.deviceId === null
 				? m.microphone_status_none()
 				: m.microphone_status_missing();

@@ -61,6 +61,8 @@ A new microphone starts off air. One that loses its device goes off air after a 
 
 Finding, opening and closing goes as for the Local Outputs: on a thread for each audio host, outside every lock (`crates/broadcast/src/microphones.rs`). They are other threads than those of the outputs, so a microphone that hangs holds up no speaker. Nothing waits for them, except a quit, for a second at most together with the outputs.
 
+A device can stand still for a moment, as on a busy computer. The microphone stays as it was for a second, on air or not, and the button and the lock work meanwhile. After that the device counts as gone.
+
 A device that is gone is looked for after 1 s, and then after twice as long every time, up to 10 s. When it is in the list of devices again it is looked for at once, and it comes back off air. Another one never takes its place by itself: that could be a microphone in another room. A microphone on the default device takes the one that is the default then.
 
 A microphone is never the clock of the engine when the clock is on Auto.

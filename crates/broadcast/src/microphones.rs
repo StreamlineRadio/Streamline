@@ -358,7 +358,7 @@ impl Microphones {
         desk.turn_count += 1;
         let turn = Turn(desk.turn_count);
         let microphone = desk.microphone(window_id)?;
-        if !matches!(microphone.status, Status::Opening | Status::Open) {
+        if !microphone.can_talk() {
             return Err(TalkError::NoDevice);
         }
         microphone.talk(talk(turn));
@@ -688,6 +688,13 @@ impl Microphone {
 
     fn is_on_air(&self) -> bool {
         self.talk != Talk::OffAir
+    }
+
+    /// One whose device stands still goes on air too: it is `Missing` for a moment then, until the device
+    /// goes on or closes, see [`STALL_LIMIT`].
+    fn can_talk(&self) -> bool {
+        let device = self.port.device();
+        self.status == Status::Opening || device.is_some_and(|device| !device.clock().is_gone())
     }
 
     fn is_heard_by_its_dj(&self) -> bool {
@@ -1428,6 +1435,29 @@ mod tests {
         assert_eq!(studio.toasts(), [""; 0]);
         assert_eq!(studio.state("mic")["isLive"], true);
         studio.wait_to_hear(microphone_sample(0));
+    }
+
+    #[test]
+    fn a_microphone_that_stalls_for_a_moment_can_go_on_air_then_but_not_after_it_closed() {
+        let mut studio = studio();
+        studio.open(on(None));
+        studio.devices.stand_still("desk", true);
+        studio.wait_until("mic", "missing");
+
+        studio.talk(true).unwrap();
+        studio.microphones().lock_on_air("mic").unwrap();
+        assert_eq!(studio.is_live_and_locked(), (true, true));
+
+        studio.devices.stand_still("desk", false);
+        studio.wait_until("mic", "open");
+        assert_eq!(studio.is_live_and_locked(), (true, true));
+        studio.wait_to_hear(microphone_sample(0));
+
+        studio.devices.stand_still("desk", true);
+        studio.wait_until("mic", "missing");
+        studio.check(2 * SECOND);
+        assert_eq!(studio.is_live_and_locked(), (false, false));
+        assert_eq!(studio.talk(true), Err(TalkError::NoDevice));
     }
 
     #[test]

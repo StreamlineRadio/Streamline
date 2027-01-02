@@ -269,7 +269,7 @@ The device records for as long as the window is there, also off air. So the firs
 
 There is no question to the user before any of these, also not when a stream is on air.
 
-`pttDown()` and `lock(true)` fail with `failed` and the reason `noDevice` when no device records: it is gone, or the system keeps the microphone from the app. More reasons can come.
+`pttDown()` and `lock(true)` fail with `failed` and the reason `noDevice` when no device records: it is gone, or the system keeps the microphone from the app. More reasons can come. A device that stands still for a moment isn't gone: for a second at most `status` is `missing` then, and the commands work.
 
 There is one talk button, whoever presses it. The user can let go of it in the window while your plugin holds it, and the other way around. To show whether someone is on air, go by `isLive` and not by what you sent.
 

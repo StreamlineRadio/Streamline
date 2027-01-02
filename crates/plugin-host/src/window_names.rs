@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Weak;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use streamline_core::layouts::clean_title;
 use streamline_db::{Connection, Error, Writer, module_instances, settings};
@@ -24,9 +24,16 @@ const KEY_PREFIX: &str = "windowNames.";
 pub(crate) const AT_ONCE: u32 = 10;
 const MOST_TO_PICK_FROM: usize = 1000;
 
-/// The names that a module gave, by the id of the window. What the logic of a singleton gives is under
-/// the id of the module, for all its windows.
-pub(crate) type WindowNames = BTreeMap<String, String>;
+/// The names that a module gave its windows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowNames {
+    /// Whether it was a singleton then. They don't count for one that isn't, or the other way round.
+    pub of_singleton: bool,
+    /// By the id of the window. What the logic of a singleton gives is under the id of the module, for
+    /// all its windows.
+    pub by_id: BTreeMap<String, String>,
+}
 
 /// What a module wants a window to be called.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Type)]
@@ -113,14 +120,13 @@ pub(crate) fn load(conn: &Connection) -> Result<HashMap<String, WindowNames>, Er
     let mut by_module = HashMap::new();
     for (key, stored) in settings::list_with_prefix(conn, KEY_PREFIX)? {
         let module_id = &key[KEY_PREFIX.len()..];
-        let Ok(stored) = serde_json::from_str::<WindowNames>(&stored) else {
+        let Ok(mut names) = serde_json::from_str::<WindowNames>(&stored) else {
             tracing::warn!(module = module_id, "the names of windows can't be read");
             continue;
         };
-        let mut names = WindowNames::new();
-        for (window_id, name) in stored {
-            if window_id == module_id || module_instances::layout_of(conn, &window_id)?.is_some() {
-                names.insert(window_id, name);
+        for window_id in names.by_id.keys().cloned().collect::<Vec<_>>() {
+            if window_id != module_id && module_instances::layout_of(conn, &window_id)?.is_none() {
+                names.by_id.remove(&window_id);
             }
         }
         by_module.insert(module_id.to_owned(), names);

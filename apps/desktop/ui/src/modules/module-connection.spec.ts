@@ -1073,13 +1073,35 @@ describe('ModuleConnection', () => {
 			expect(page.about(3)).toEqual([{ kind: 'answered', id: 3, value: null }]);
 		});
 
-		it('are 16 at most that wait', async () => {
-			commands.moduleNameWindow.mockReturnValue(new Promise(() => {}));
+		it('are the last one of each while the host is at work, and only a first free one waits with 16', async () => {
+			let answer: (name: string) => void = () => {};
+			commands.moduleNameWindow.mockReturnValueOnce(
+				new Promise<string>((resolve) => (answer = resolve))
+			);
+			const pick = (id: number): PageRequest => ({
+				id,
+				kind: 'nameWindow',
+				name: { firstFreeOf: ['A'] }
+			});
 
-			await page.sends(...Array.from({ length: 17 }, (_, id) => named(id, `${id}`)));
-
+			await page.sends(...Array.from({ length: 30 }, (_, id) => named(id, `${id}`)));
 			expect(commands.moduleNameWindow).toHaveBeenCalledOnce();
-			expect(page.about(16)).toEqual([{ kind: 'refused', id: 16, error: { kind: 'busy' } }]);
+			expect(page.about(1)).toEqual([{ kind: 'answered', id: 1, value: null }]);
+			expect(page.about(29)).toEqual([]);
+			await page.sends(...Array.from({ length: 17 }, (_, id) => pick(30 + id)), named(47, 'Last'));
+			expect(page.about(45)).toEqual([{ kind: 'refused', id: 45, error: { kind: 'busy' } }]);
+
+			commands.moduleNameWindow.mockImplementation(async (_windowId, name) =>
+				'text' in name ? name.text : 'A'
+			);
+			answer('0');
+			await settled();
+
+			const names = commands.moduleNameWindow.mock.calls.map(([, name]) => name);
+			expect(names.slice(0, 3)).toEqual([{ text: '0' }, { text: '29' }, { firstFreeOf: ['A'] }]);
+			expect(names.at(-1)).toEqual({ text: 'Last' });
+			expect(page.about(0)).toEqual([{ kind: 'answered', id: 0, value: '0' }]);
+			expect(page.about(47)).toEqual([{ kind: 'answered', id: 47, value: 'Last' }]);
 		});
 
 		it('do not come from a page that is gone', async () => {

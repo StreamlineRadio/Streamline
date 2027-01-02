@@ -226,7 +226,7 @@ export class ModuleConnection {
 			case 'hideMeter':
 				return this.#meters?.take(request, tell);
 			case 'nameWindow':
-				return this.#names.add(request, tell);
+				return this.#nameWindow(request, tell);
 			case 'ask':
 			case 'openDialog':
 				return host.dialogs.take(request, tell);
@@ -238,6 +238,14 @@ export class ModuleConnection {
 			default:
 				return this.#songDrags?.take(request, tell);
 		}
+	}
+
+	/** The last name counts, so a text takes the place of one that still waits, and always gets there. */
+	#nameWindow(request: RequestOf<'nameWindow'>, tell: Tell) {
+		if (!('text' in request.name)) return this.#names.add(request, tell);
+		const older = this.#names.takeBackLast(({ name }) => 'text' in name);
+		older?.tell({ kind: 'answered', id: older.request.id, value: null });
+		this.#names.add(request, tell, Infinity);
 	}
 
 	#sendCommand({ instanceId, interface: interfaceName, command, payload }: RequestOf<'rpc'>) {
@@ -344,12 +352,18 @@ class RequestQueue<Request extends PageRequest> {
 		this.#answerTo = answerTo;
 	}
 
-	add(request: Request, tell: Tell) {
-		if (this.#waiting.length >= this.#most) {
+	add(request: Request, tell: Tell, most = this.#most) {
+		if (this.#waiting.length >= most) {
 			return tell({ kind: 'refused', id: request.id, error: { kind: 'busy' } });
 		}
 		this.#waiting.push({ request, tell, isSent: false });
 		void this.#sendNext(this.#targetOf(request));
+	}
+
+	/** Forgets the last request and gives it, when it is not sent yet and this is true of it. */
+	takeBackLast(isMeant: (request: Request) => boolean): Waiting<Request> | undefined {
+		const last = this.#waiting.at(-1);
+		if (last && !last.isSent && isMeant(last.request)) return this.#waiting.pop();
 	}
 
 	/** The requests that are not sent yet, which it forgets. */

@@ -19,9 +19,11 @@ pub use crate::bindings::streamline::host::window_name::NameError;
 /// is cut off, and characters that nobody sees are left out. An empty text takes the name off, and the
 /// window has the `windowName` of the manifest again if there is one.
 ///
-/// Fails with [`NameError::NoWindow`] in a plugin without a window, with [`NameError::Busy`] when the
-/// plugin gives more than 10 names at once, or more than one every second after that, and with
-/// [`NameError::NotRunning`] while it is being turned off.
+/// A window gets 10 names at once, and one more every second after that. Of the names that come quicker
+/// only the last one waits, and the window has it as soon as there is a place again.
+///
+/// Fails with [`NameError::NoWindow`] in a plugin without a window, and with [`NameError::NotRunning`]
+/// while it is being turned off.
 pub fn set(name: &str) -> Result<(), NameError> {
     host::set(name)
 }
@@ -30,8 +32,9 @@ pub fn set(name: &str) -> Result<(), NameError> {
 /// tells which one that is. The names that the user gave count too. A window that has one of them already
 /// keeps it, so you can do this at every start.
 ///
-/// Fails like [`set`], and with [`NameError::AllTaken`] when none is free. Only the first 1,000 names
-/// count.
+/// Fails like [`set`], with [`NameError::AllTaken`] when none is free, and with [`NameError::Busy`] when
+/// the window had its names for now. A name of [`set`] that waits is gone after this. Only the first
+/// 1,000 names count.
 pub fn set_first_free(
     names: impl IntoIterator<Item = impl Into<String>>,
 ) -> Result<String, NameError> {

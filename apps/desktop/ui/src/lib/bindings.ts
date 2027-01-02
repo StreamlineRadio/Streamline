@@ -343,8 +343,9 @@ export const commands = {
 	moduleLoadAgain: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_load_again", { windowId }, options),
 	/**
 	 * Gives the window `window_id` the name that its module has for it, which shows until the user gives it
-	 * another one. Returns the name that it has now, or null when the other windows of the module have all
-	 * of the names to pick from. A pop-out can only do this for its own window.
+	 * another one. Returns the name that it has now, or has within a second or so when names come too
+	 * quickly, and null when the other windows of the module have all of the names to pick from. A pop-out
+	 * can only do this for its own window.
 	 */
 	moduleNameWindow: (windowId: string, name: NewWindowName, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("module_name_window", { windowId, name }, options),
 	/**

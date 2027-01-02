@@ -122,20 +122,26 @@ export interface HostApi {
 	 * that one, yours is back. Streamline keeps the name with the window, also for the next time that it
 	 * starts.
 	 *
-	 * Both reject with a `HostError`, of the kind `busy` when the window got more than 10 names at once,
-	 * or more than one every second after that.
+	 * A window gets 10 names at once, and one more every second after that. Both reject with a
+	 * `HostError` when the module isn't running.
 	 */
 	readonly windowName: {
 		/**
 		 * Shows this name. Give it in the language of the user. It is one line: over 100 characters it is
 		 * cut off, and characters that nobody sees are left out. An empty text takes the name off, and the
 		 * window has the `windowName` of the manifest again if there is one.
+		 *
+		 * Of the names that come too quickly only the last one waits, and the window has it as soon as
+		 * there is a place again.
 		 */
 		set(name: string): Promise<void>;
 		/**
 		 * Shows the first of these names that no other window of the module in the layout has, also not one
 		 * that the user gave. Gives that name, or `null` when none is free. A window that has one of them
 		 * already keeps it, so you can do this each time that the page opens. Only the first 1,000 count.
+		 *
+		 * Rejects with the kind `busy` when the window had its names for now. A name of `set` that waits is
+		 * gone after this.
 		 */
 		setFirstFree(names: readonly string[]): Promise<string | null>;
 	};

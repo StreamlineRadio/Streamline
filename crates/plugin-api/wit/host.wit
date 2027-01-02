@@ -222,7 +222,8 @@ interface window-name {
 		no-window,
 		/// The other windows of the module have all of these names.
 		all-taken,
-		/// The instance gave 10 names at once, and has one more every second after that.
+		/// The instance gave 10 names at once, and has one more every second after that. Only of
+		/// `set-first-free`.
 		busy,
 		/// The instance hasn't started yet, or it is being stopped.
 		not-running,
@@ -230,11 +231,12 @@ interface window-name {
 
 	/// Shows this name. Of a text over 100 characters the rest is left out, and so is every character that
 	/// nobody sees. An empty one takes the name off, and the window has the `windowName` of the manifest
-	/// again when there is one.
+	/// again when there is one. Of those that come too quickly only the last one waits, and the window has
+	/// it as soon as there is a place for it.
 	set: func(name: string) -> result<_, name-error>;
 	/// Shows the first of these names that no other window of the module in the layout has, also not one
 	/// that the user gave, and tells which one that is. A window that has one of them already keeps it. Only
-	/// the first 1,000 count.
+	/// the first 1,000 count. A name of `set` that waits is gone after this.
 	set-first-free: func(names: list<string>) -> result<string, name-error>;
 }
 

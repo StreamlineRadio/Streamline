@@ -105,26 +105,20 @@ fn a_module_without_a_window_has_none_to_name() {
 }
 
 #[test]
-fn a_module_that_names_its_window_too_often_has_to_wait() {
+fn the_last_of_many_names_always_gets_to_the_window() {
     let rig = Rig::named_windows("com.alice.names-a-lot", TITLE, &[("a", "")]);
 
-    for number in 0..10 {
+    for number in 0..100 {
         let name = number.to_string();
         assert_eq!(rig.act_in("a", "name the window", &name), ok(""));
-        assert_eq!(
-            rig.act_in("a", "name the window", &name),
-            ok(""),
-            "the same"
-        );
     }
-    // A second may have passed by now, and then it has one more.
-    let mut more = (10..13).map(|number| rig.act_in("a", "name the window", &number.to_string()));
-    let refused = more.find(Result::is_err).expect("a refusal");
+    assert_ne!(rig.name_of("a"), "99", "it has to wait");
+
+    wait_until("the last one", || rig.name_of("a") == "99");
+
+    let refused = rig.act_in("a", "name it after the first free", LETTERS);
     assert_refused(&refused, "busy");
-    wait_until("it may again", || {
-        rig.act_in("a", "name the window", "later").is_ok()
-    });
-    assert_eq!(rig.name_of("a"), "later");
+    assert_eq!(rig.name_of("a"), "99");
 }
 
 #[test]

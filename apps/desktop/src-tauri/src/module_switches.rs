@@ -762,9 +762,12 @@ pub(crate) mod tests {
         assert_eq!(name(&fixture.window, &window_b, names), "Other");
         let taken = name(&fixture.window, &window_b, free(&["Wide", "Small"]));
         assert_eq!(taken, Value::Null);
-        let mut answers =
-            (0..100).map(|it| name(&pop_out, &window_a, json!({"text": it.to_string()})));
-        assert!(answers.any(|answer| answer == json!({"kind": "busy"})));
+        for number in 0..50 {
+            let text = number.to_string();
+            assert_eq!(name(&pop_out, &window_a, json!({"text": text})), text);
+        }
+        let refused = name(&pop_out, &window_a, free(&["First"]));
+        assert_eq!(refused, json!({"kind": "busy"}));
         assert_eq!(name(&fixture.window, "gone", free(&["Other"])), unavailable);
     }
 }

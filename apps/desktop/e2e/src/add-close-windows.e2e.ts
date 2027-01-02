@@ -512,7 +512,7 @@ describe('adding and closing module windows in the app', () => {
 		await app.ui.press(KEYS.enter);
 
 		const added = await windowThatComes(before);
-		assert.equal(await windowTitle(added), 'Local Output');
+		assert.equal(await windowTitle(added), 'Local Output: no device');
 		await waitUntil('sound here', playsHere);
 	});
 

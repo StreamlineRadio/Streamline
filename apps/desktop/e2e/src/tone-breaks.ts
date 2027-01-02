@@ -17,6 +17,13 @@ const JUMP_TOLERANCE_FRAMES = 0.5;
 const SHIFT_TOLERANCE_FRAMES = 0.1;
 /** An MP3 shifts the tone by up to 0.21 frames right after a silence that itself wasn't heard. */
 const SHIFT_TOLERANCE_NEAR_SILENCE_FRAMES = 0.24;
+/** 8 ms, which is 4 whole periods of the tone, for the short tone before or after a late block. */
+const SHORT_WINDOW_FRAMES = 375;
+/**
+ * An MP3 shifts such a window next to a silence by up to a third of a frame, and what is left of a
+ * silence at its start adds half a frame. Up to 25 lost blocks shift the tone by 3.5 frames or more.
+ */
+const SHIFT_TOLERANCE_IN_SHORT_WINDOW_FRAMES = 2;
 const LEVEL_TOLERANCE = 0.05;
 /** The tone itself is below this share of its level for a twelfth of a period. */
 const QUIET_LEVEL = 0.25;
@@ -94,19 +101,27 @@ const silencesIn = (samples: Float32Array, quietLevel: number): Silence[] => {
 	return silences;
 };
 
-/** How far the tone shifted, apart from what the silences in it explain. */
-const unexplainedShift = (samples: Float32Array, silences: Silence[]): number => {
+/**
+ * How far the tone shifted, apart from what the silences in it explain. It is measured from the first
+ * window without a silence to the last one, which also stay `smearFrames` away from the silences.
+ */
+const unexplainedShift = (
+	samples: Float32Array,
+	silences: Silence[],
+	windowFrames: number,
+	smearFrames: number
+): number => {
 	let [from, to] = [0, samples.length];
 	for (const { start, end } of silences) {
-		if (start < from + WINDOW_FRAMES + SMEAR_FRAMES) from = end + SMEAR_FRAMES;
+		if (start < from + windowFrames + smearFrames) from = end + smearFrames;
 	}
 	for (const { start, end } of silences.toReversed()) {
-		if (end > to - WINDOW_FRAMES - SMEAR_FRAMES) to = start - SMEAR_FRAMES;
+		if (end > to - windowFrames - smearFrames) to = start - smearFrames;
 	}
-	const last = to - WINDOW_FRAMES;
+	const last = to - windowFrames;
 	assert.ok(from < last, 'there is too little tone between the silences');
 	const [first, second] = [from, last].map(
-		(start) => toneWindow(samples.subarray(start, start + WINDOW_FRAMES)).phase
+		(start) => toneWindow(samples.subarray(start, start + windowFrames)).phase
 	);
 	const silentFrames = silences
 		.filter(({ start }) => start > from && start < last)
@@ -122,6 +137,8 @@ export interface HeardTone {
 	silentBlocks: number;
 	/** What those don't explain of how far the tone shifted: 25.25 frames for each lost block. */
 	unexplainedFrames: number;
+	/** The same with the short tone before the first and after the last silence, and less exact. */
+	unexplainedFramesToTheEnds: number;
 	longestSilenceFrames: number;
 }
 
@@ -152,7 +169,8 @@ export const measureTone = (samples: Float32Array): HeardTone => {
 		seconds: samples.length / SAMPLE_RATE,
 		breaks,
 		silentBlocks: silences.reduce((total, { blocks }) => total + blocks, 0),
-		unexplainedFrames: unexplainedShift(samples, silences),
+		unexplainedFrames: unexplainedShift(samples, silences, WINDOW_FRAMES, SMEAR_FRAMES),
+		unexplainedFramesToTheEnds: unexplainedShift(samples, silences, SHORT_WINDOW_FRAMES, 0),
 		longestSilenceFrames: Math.max(0, ...silences.map(({ start, end }) => end - start))
 	};
 };
@@ -200,17 +218,22 @@ export const assertOnlyLateBlocks = (
 	lateBlocks: number,
 	atLeast = lateBlocks
 ): void => {
-	const { breaks, silentBlocks, unexplainedFrames, longestSilenceFrames } = heardTone;
+	const { breaks, silentBlocks, longestSilenceFrames } = heardTone;
 	const report = JSON.stringify({ ...heardTone, lateBlocks });
 	assert.ok(silentBlocks <= lateBlocks, `more silent blocks than late ones: ${report}`);
 	assert.ok(silentBlocks >= atLeast, `fewer silent blocks than late ones: ${report}`);
 	assert.ok(breaks.length <= silentBlocks * BREAKS_PER_LATE_BLOCK, `breaks: ${report}`);
 	const toleranceFrames =
 		silentBlocks < lateBlocks ? SHIFT_TOLERANCE_NEAR_SILENCE_FRAMES : SHIFT_TOLERANCE_FRAMES;
-	assert.ok(
-		Math.abs(unexplainedFrames) <= toleranceFrames,
-		`shifted by ${unexplainedFrames} frames that no late block explains: ${report}`
-	);
+	for (const [frames, tolerance] of [
+		[heardTone.unexplainedFrames, toleranceFrames],
+		[heardTone.unexplainedFramesToTheEnds, SHIFT_TOLERANCE_IN_SHORT_WINDOW_FRAMES]
+	]) {
+		assert.ok(
+			Math.abs(frames) <= tolerance,
+			`shifted by ${frames} frames that no late block explains: ${report}`
+		);
+	}
 	assert.ok(
 		longestSilenceFrames <= MAX_LATE_BLOCKS_IN_A_ROW * BLOCK_FRAMES,
 		`silent for too long: ${report}`

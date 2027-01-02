@@ -175,7 +175,7 @@ describe('a profile saved before the Deck and the Library got an id in streamlin
 			'Deck: A',
 			'Encoders',
 			'Library',
-			'Local Output',
+			'Local Output: no device',
 			'acme.thing: Plugin'
 		]);
 		assert.deepEqual(
@@ -183,7 +183,7 @@ describe('a profile saved before the Deck and the Library got an id in streamlin
 				.filter(({ hasModule }) => hasModule)
 				.map(({ title }) => title)
 				.sort(),
-			['Deck: A', 'Library', 'Local Output']
+			['Deck: A', 'Library', 'Local Output: no device']
 		);
 	});
 

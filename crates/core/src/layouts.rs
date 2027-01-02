@@ -535,6 +535,21 @@ impl Layouts {
         Ok(stored)
     }
 
+    /// The settings of every window of a module, in all layouts, also what isn't saved yet.
+    pub fn settings_of(&self, module_id: &str) -> Result<Vec<String>, LayoutError> {
+        // Before the ones in memory: a layout that is saved right now is in one of the two.
+        let stored =
+            streamline_db::module_instances::settings_of(&lock(&self.inner.db_reader), module_id)?;
+        let state = lock(&self.inner.state);
+        let in_memory = state.layouts.values().flat_map(|it| &it.layout.instances);
+        let in_memory = in_memory.filter(|instance| instance.module_id == module_id);
+        let mut settings: Vec<_> = in_memory.map(|it| it.settings_json.clone()).collect();
+        let others = stored.into_iter();
+        let others = others.filter(|(layout_id, _)| !state.layouts.contains_key(layout_id));
+        settings.extend(others.map(|(_, settings_json)| settings_json));
+        Ok(settings)
+    }
+
     /// The active layout, with the ports that the app connects in it.
     pub fn active_with_ports(&self) -> Option<(Layout, Vec<AutomaticPort>)> {
         let (mut layout, around) = {
@@ -3322,6 +3337,22 @@ mod tests {
         ] {
             assert_eq!(layouts.module_of(id).unwrap().as_deref(), module_id);
         }
+    }
+
+    #[test]
+    fn the_settings_of_a_module_come_from_every_layout_and_have_what_is_not_saved_yet() {
+        let fixture = running();
+        let layouts = fixture.open(SAVE_DEBOUNCE);
+        layouts.save(layout("main", true)).unwrap();
+        layouts.save(layout("other", false)).unwrap();
+        drop(layouts);
+        let layouts = fixture.open(Duration::from_secs(3600));
+
+        layouts.keep_setting("main-deck", "gain", json!(1));
+
+        let settings = layouts.settings_of(DECK_MODULE_ID).unwrap();
+        assert_eq!(settings, [r#"{"gain":1}"#, "{}"]);
+        assert!(layouts.settings_of(MIXER).unwrap().is_empty());
     }
 
     fn layout_without_decks(id: &str) -> Layout {

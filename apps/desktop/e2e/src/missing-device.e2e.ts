@@ -84,15 +84,14 @@ describe('a picked device that is not there when the app starts', { skip: !hasSo
 			SHELL_TIMEOUT_MS
 		);
 
-	/** Of every window and everything in it. */
+	/** Of every window and everything in it, but the text of its title: that has the name of the device. */
 	const places = () =>
 		app.ui.executeScript<number[][]>(
-			`return [...document.querySelectorAll('[data-window-id], [data-window-id] *:not(option)')].map(
-				(element) => {
-					const { x, y, width, height } = element.getBoundingClientRect();
-					return [x, y, width, height];
-				}
-			);`
+			`const inWindows = '[data-window-id] *:not(option, [data-drag-handle] span)';
+			return [...document.querySelectorAll('[data-window-id], ' + inWindows)].map((element) => {
+				const { x, y, width, height } = element.getBoundingClientRect();
+				return [x, y, width, height];
+			});`
 		);
 
 	const hasFocus = (selector: string) =>

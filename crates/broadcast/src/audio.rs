@@ -29,7 +29,7 @@ use streamline_audio::playhead::playhead_publisher;
 use streamline_audio::sink::OutputSinks;
 use streamline_audio::tap::{TapReader, tap_ring};
 use streamline_audio::{BLOCK_FRAMES, SAMPLE_RATE};
-use streamline_core::device_names::DeviceNames;
+use streamline_core::device_names::{DeviceNames, Direction, Picked};
 use streamline_core::health::Health;
 #[cfg(any(test, feature = "test-hooks"))]
 use streamline_core::routing::Edge;
@@ -334,6 +334,16 @@ impl AudioEngine {
     /// The Local Outputs, which play what this engine plays.
     pub fn outputs(&self) -> &Arc<Outputs> {
         &self.outputs
+    }
+
+    /// The devices that the windows are on, also the ones that are missing.
+    pub fn devices_of_windows(&self) -> Picked {
+        let outputs = self.outputs.device_ids().into_iter();
+        let inputs = self.microphones.device_ids().into_iter();
+        let outputs = outputs.map(|device_id| (Direction::Output, device_id));
+        outputs
+            .chain(inputs.map(|device_id| (Direction::Input, device_id)))
+            .collect()
     }
 
     /// A player to give to `set_players`, of the window `instance`. Its position and level are
@@ -885,7 +895,13 @@ pub(crate) mod tests {
         let audio_engine = start_on(&host, Ok(Backend::Null)).unwrap();
         let runtime = Runtime::new().unwrap();
 
-        let device_watch = DeviceWatch::start(Backend::Null, AudioHost::Auto, host.store.clone());
+        let device_watch = DeviceWatch::start(
+            Backend::Null,
+            AudioHost::Auto,
+            host.store.clone(),
+            Arc::default(),
+            || None,
+        );
 
         follow_outputs(
             &audio_engine,

@@ -1,11 +1,12 @@
 <script lang="ts">
 	import { m } from './paraglide/messages.js';
 	import { getLocale } from './paraglide/runtime.js';
-	import type {
-		LocalOutputState,
-		OutputDevice,
-		OutputStatus,
-		PickFailure
+	import {
+		deviceLabel,
+		type LocalOutputState,
+		type OutputDevice,
+		type OutputStatus,
+		type PickFailure
 	} from './local-output-state';
 
 	interface Props {
@@ -51,7 +52,6 @@
 	let selectElement: HTMLSelectElement;
 	const list = $derived(held ?? { output, devices });
 
-	const deviceLabel = $derived(list.output?.deviceName ?? list.output?.deviceId ?? '');
 	const isListed = $derived(list.devices.some((device) => device.id === list.output?.deviceId));
 	/** A missing device gets an entry of its own, so picking it again once it is back is a change. */
 	const selected = $derived(
@@ -143,10 +143,10 @@
 		>
 			{#if list.output?.status === 'missing'}
 				<option value={NO_DEVICE} disabled>
-					{m.local_output_device_missing({ device: deviceLabel })}
+					{m.local_output_device_missing({ device: deviceLabel(list.output) })}
 				</option>
 			{:else if list.output?.status === 'open' && !isListed}
-				<option value={list.output.deviceId}>{deviceLabel}</option>
+				<option value={list.output.deviceId}>{deviceLabel(list.output)}</option>
 			{:else if list.output?.status !== 'open'}
 				<option value={NO_DEVICE} disabled>
 					{list.output || !hasEngine ? m.local_output_device_none() : '\u00a0'}

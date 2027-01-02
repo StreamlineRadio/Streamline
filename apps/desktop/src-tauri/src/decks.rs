@@ -439,8 +439,17 @@ pub(crate) mod tests {
             .unwrap();
             let engine = start_engine(&store, &toasts);
             let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
-            let messages =
-                ConnectionMessages::new(Arc::clone(&on_air), Arc::clone(&toasts), "en", |_| None);
+            let messages = ConnectionMessages::new(
+                Arc::clone(&on_air),
+                Arc::clone(&toasts),
+                "en",
+                |_| None,
+                {
+                    let outputs = Arc::clone(engine.outputs());
+                    move |window_id| outputs.device_of(window_id)
+                },
+                runtime.handle().clone(),
+            );
             let shared = Arc::new(DeckShared {
                 store: Arc::clone(&store),
                 toasts,

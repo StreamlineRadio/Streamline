@@ -42,6 +42,7 @@
 		settingsPageHeight,
 		settingsPage,
 		titleOf = windowTitle,
+		isTitleKnown = () => true,
 		closingNote,
 		isShown = () => true,
 		modules = [],
@@ -60,6 +61,8 @@
 		settingsPageHeight?: (moduleWindow: ModuleInstance) => number | undefined;
 		settingsPage?: Snippet<[ModuleInstance, PageSettings]>;
 		titleOf?: (moduleWindow: ModuleInstance) => string;
+		/** Whether `titleOf` gives the whole title. Until it does, the title bar waits with it for a moment. */
+		isTitleKnown?: (moduleWindow: ModuleInstance) => boolean;
 		/** What the question before closing a window adds. The second value: no other window has its module. */
 		closingNote?: (moduleWindow: ModuleInstance, isLast: boolean) => ClosingNote | undefined;
 		/** Whether a window is on screen. One that comes back has its place and size again. */
@@ -372,8 +375,10 @@
 				<div class="flex h-8 shrink-0 items-center bg-primary-800">
 					<WindowTitle
 						{title}
+						isKnown={isTitleKnown(moduleWindow)}
 						name={moduleWindow.title}
 						moduleName={titleOf({ ...moduleWindow, title: '' })}
+						windowRect={rect}
 						onrename={(name) => model.rename(moduleWindow.id, name)}
 					/>
 					{#if hiddenProblems > 0}

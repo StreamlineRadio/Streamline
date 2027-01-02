@@ -1,12 +1,15 @@
 //! The connections that the app makes for the ports of plugins: they follow the plugins that are
 //! known, and on air the user hears of one that moved.
 
+use std::iter;
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use streamline_broadcast::local_output::DeviceOfWindow;
 use streamline_core::autoconnect::{self, AutomaticPort};
 use streamline_core::layouts::{
-    DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layout, Layouts, MICROPHONE_MODULE_ID,
+    DECK_MODULE_ID, LOCAL_OUTPUT_MODULE_ID, Layout, Layouts, MICROPHONE_MODULE_ID, ModuleInstance,
 };
 use streamline_core::onair::OnAir;
 use streamline_core::routing::{Endpoint, NodeId};
@@ -15,9 +18,14 @@ use streamline_plugin_api::HostNode;
 use streamline_plugin_host::ModuleLifecycle;
 use tokio::runtime::Handle;
 use tokio::task::spawn_blocking;
+use tokio::time::{sleep, timeout};
 
 use crate::decks::Decks;
 use crate::ui_messages;
+
+/// How long a message waits for the device of a window that just opened. The title bar waits as long.
+const DEVICE_LIMIT: Duration = Duration::from_secs(1);
+const DEVICE_PACE: Duration = Duration::from_millis(20);
 
 /// Connects by the plugins that are known now, and from then on by every one that comes, goes or gets
 /// other ports.
@@ -46,16 +54,32 @@ pub fn follow_plugins(
     });
 }
 
-/// Gives the name of a plugin, when it was ever read.
-type PluginName = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
-
 pub struct ConnectionMessages {
     on_air: Arc<OnAir>,
     toasts: Arc<Toasts>,
-    language: &'static str,
-    plugin_name: PluginName,
+    names: Arc<Names>,
+    runtime: Handle,
+    last: Arc<Mutex<Last>>,
+}
+
+#[derive(Default)]
+struct Last {
     /// The layout that was the active one the last time, by its id, with its ports.
-    last: Mutex<Option<(String, Vec<AutomaticPort>)>>,
+    active: Option<(String, Vec<AutomaticPort>)>,
+    /// How many changes there were to tell.
+    changes: u64,
+}
+
+/// Tells something of what has this id.
+type AskAbout<T> = Box<dyn Fn(&str) -> T + Send + Sync>;
+
+/// What the nodes are called, as their windows have it.
+struct Names {
+    language: &'static str,
+    /// Known from when the plugin was first read.
+    plugin_name: AskAbout<Option<String>>,
+    /// Of a Local Output window.
+    device_of: AskAbout<DeviceOfWindow>,
 }
 
 impl ConnectionMessages {
@@ -64,13 +88,19 @@ impl ConnectionMessages {
         toasts: Arc<Toasts>,
         language: &'static str,
         plugin_name: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+        device_of: impl Fn(&str) -> DeviceOfWindow + Send + Sync + 'static,
+        runtime: Handle,
     ) -> Self {
         ConnectionMessages {
             on_air,
             toasts,
-            language,
-            plugin_name: Box::new(plugin_name),
-            last: Mutex::new(None),
+            names: Arc::new(Names {
+                language,
+                plugin_name: Box::new(plugin_name),
+                device_of: Box::new(device_of),
+            }),
+            runtime,
+            last: Arc::default(),
         }
     }
 
@@ -79,19 +109,77 @@ impl ConnectionMessages {
     pub fn follow(&self, active: Option<&(Layout, Vec<AutomaticPort>)>) {
         let now = active.map(|(layout, ports)| (layout.id.clone(), ports.clone()));
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = mem::replace(&mut *last, now);
+        let before = mem::replace(&mut last.active, now);
         let (Some((layout, ports)), Some((layout_id, before))) = (active, before) else {
             return;
         };
         if layout.id != layout_id || !self.on_air.is_on_air() {
             return;
         }
-        let toast = match autoconnect::moved(&before, ports).as_slice() {
-            [] => return,
-            [port] => self.message(layout, port),
-            moved => Toast::info("connections_moved").param("count", moved.len()),
+        let moved = autoconnect::moved(&before, ports);
+        last.changes += u64::from(!moved.is_empty());
+        match moved.as_slice() {
+            [] => {}
+            [port] => self.tell(layout, port, last.changes),
+            moved => {
+                let toast = Toast::info("connections_moved").param("count", moved.len());
+                self.toasts.raise(toast);
+            }
+        }
+    }
+
+    /// Tells it once the devices in the message are known. A Local Output that the user just added only
+    /// opens its device after the decks have followed the layout. By then it can be closed again, or
+    /// there is something newer to tell.
+    fn tell(&self, layout: &Layout, port: &AutomaticPort, change: u64) {
+        if !self.names.waits_for_a_device(layout, port) {
+            self.toasts.raise(self.names.message(layout, port));
+            return;
+        }
+        let (names, toasts) = (Arc::clone(&self.names), Arc::clone(&self.toasts));
+        let last = Arc::clone(&self.last);
+        let (layout, port) = (layout.clone(), port.clone());
+        self.runtime.spawn(async move {
+            let known = async {
+                while names.waits_for_a_device(&layout, &port) {
+                    sleep(DEVICE_PACE).await;
+                }
+            };
+            // Without the device when it takes too long.
+            let _ = timeout(DEVICE_LIMIT, known).await;
+            let last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            if last.changes == change && last.has(&layout, &port) {
+                toasts.raise(names.message(&layout, &port));
+            }
+        });
+    }
+}
+
+impl Last {
+    /// Whether the port is still connected to the same ones in this layout.
+    fn has(&self, layout: &Layout, port: &AutomaticPort) -> bool {
+        let Some((layout_id, ports)) = &self.active else {
+            return false;
         };
-        self.toasts.raise(toast);
+        let is_same =
+            |now: &AutomaticPort| now.port == port.port && now.connected_to == port.connected_to;
+        *layout_id == layout.id && ports.iter().any(is_same)
+    }
+}
+
+impl Names {
+    fn waits_for_a_device(&self, layout: &Layout, port: &AutomaticPort) -> bool {
+        let mut ends = iter::once(&port.port).chain(&port.connected_to);
+        ends.any(|end| {
+            let window = window_of(layout, &end.node);
+            window.is_some_and(|window| self.device_of(window) == Some(DeviceOfWindow::Opens))
+        })
+    }
+
+    /// The device of a Local Output without a name of its own.
+    fn device_of(&self, window: &ModuleInstance) -> Option<DeviceOfWindow> {
+        let has_a_device = window.module_id == LOCAL_OUTPUT_MODULE_ID && window.title.is_empty();
+        has_a_device.then(|| (self.device_of)(&window.id))
     }
 
     fn message(&self, layout: &Layout, port: &AutomaticPort) -> Toast {
@@ -120,7 +208,7 @@ impl ConnectionMessages {
             NodeId::Utility(id) => return id.clone(),
             NodeId::Module(id) => id,
         };
-        let window = layout.instances.iter().find(|window| window.id == *id);
+        let window = window_of(layout, &port.node);
         let module_id = window.map_or(id, |window| &window.module_id);
         let name = match module_id.as_str() {
             DECK_MODULE_ID => text("module_deck"),
@@ -128,13 +216,22 @@ impl ConnectionMessages {
             MICROPHONE_MODULE_ID => text("module_microphone"),
             plugin => (self.plugin_name)(plugin).unwrap_or_else(|| plugin.to_owned()),
         };
-        match window {
-            Some(window) if !window.title.is_empty() => text("window_title")
-                .replace("{name}", &name)
-                .replace("{title}", &window.title),
-            _ => name,
+        let title = match window.and_then(|window| self.device_of(window)) {
+            Some(DeviceOfWindow::Named(device)) => device,
+            _ => window.map_or(String::new(), |window| window.title.clone()),
+        };
+        if title.is_empty() {
+            return name;
         }
+        text("window_title")
+            .replace("{name}", &name)
+            .replace("{title}", &title)
     }
+}
+
+fn window_of<'a>(layout: &'a Layout, node: &NodeId) -> Option<&'a ModuleInstance> {
+    let mut windows = layout.instances.iter();
+    windows.find(|window| matches!(node, NodeId::Module(id) if *id == window.id))
 }
 
 #[cfg(test)]
@@ -149,6 +246,7 @@ mod tests {
     use streamline_core::toasts;
     use streamline_plugin_api::{Connect, PortKind};
     use streamline_plugin_host::InstalledPackage;
+    use tokio::runtime::Runtime;
 
     use super::*;
     use crate::decks::tests::{Rig, layout};
@@ -157,6 +255,8 @@ mod tests {
     const EFFECT: &str = "com.alice.effect";
     const JINGLES: &str = "com.alice.jingles";
     const MIXER: &str = "com.alice.mixer";
+    const PHONES: &str = "phones";
+    const HANGS: &str = "hangs";
 
     fn port(name: &str, kind: PortKind, connect: &[&str]) -> PluginPort {
         let targets = connect.iter().map(|target| target.parse().unwrap());
@@ -227,12 +327,28 @@ mod tests {
 
     impl Told {
         fn in_language(language: &'static str) -> Self {
+            Self::on(language, tauri::async_runtime::handle().inner().clone())
+        }
+
+        fn on(language: &'static str, runtime: Handle) -> Self {
             let store = Arc::new(Store::new(1));
             let on_air = Arc::new(OnAir::new(Arc::clone(&store)));
             on_air.set("encoder", true);
             let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
             let names = |module_id: &str| (module_id == JINGLES).then(|| "Jingles".to_owned());
-            let messages = ConnectionMessages::new(Arc::clone(&on_air), toasts, language, names);
+            let devices = |window_id: &str| match window_id {
+                PHONES => DeviceOfWindow::Named("Headphones".to_owned()),
+                HANGS => DeviceOfWindow::Opens,
+                _ => DeviceOfWindow::NoDevice,
+            };
+            let messages = ConnectionMessages::new(
+                Arc::clone(&on_air),
+                toasts,
+                language,
+                names,
+                devices,
+                runtime,
+            );
             Told {
                 store,
                 on_air,
@@ -247,7 +363,7 @@ mod tests {
             let raised = open_toasts(&self.store).split_off(before);
             let texts = raised.into_iter().map(|toast| {
                 let key = toast["messageKey"].as_str().unwrap();
-                let mut text = ui_messages::text(self.messages.language, key);
+                let mut text = ui_messages::text(self.messages.names.language, key);
                 for (name, value) in toast["params"].as_object().unwrap() {
                     let value = value.as_str().map_or(value.to_string(), str::to_owned);
                     text = text.replace(&format!("{{{name}}}"), &value);
@@ -320,6 +436,96 @@ mod tests {
         assert_eq!(told.follow(&jingles), [(json!(MOVED), gets.to_owned())]);
         let lost = "com.alice.effect isn't connected to anything any more.";
         assert_eq!(told.follow(&nobody), [(json!("warning"), lost.to_owned())]);
+    }
+
+    /// Jingles that go to a Local Output.
+    fn to_an_output() -> Plugins {
+        let to_output = vec![port("out", PortKind::Output, &[LOCAL_OUTPUT_MODULE_ID])];
+        let mut plugins = plugins(&[JINGLES]);
+        let jingles = plugin(true, to_output);
+        plugins.read.insert(JINGLES.to_owned(), jingles);
+        plugins
+    }
+
+    fn runtime() -> Runtime {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_time().build().unwrap()
+    }
+
+    #[test]
+    fn a_message_goes_without_the_device_when_that_takes_too_long_to_open() {
+        let runtime = runtime();
+        let told = Told::on("en", runtime.handle().clone());
+        let jingles = ("j", JINGLES, "");
+        let output = (HANGS, LOCAL_OUTPUT_MODULE_ID, "");
+        let connected = with_plugins(&[jingles, output], &to_an_output());
+        told.follow(&with_plugins(&[jingles], &to_an_output()));
+
+        assert_eq!(told.follow(&connected), []);
+        // As when the user moves a window.
+        assert_eq!(told.follow(&connected), []);
+        while open_toasts(&told.store).is_empty() {
+            runtime.block_on(async { sleep(DEVICE_PACE).await });
+        }
+
+        let toasts = open_toasts(&told.store);
+        assert_eq!(toasts[0]["params"]["others"], "Local Output");
+    }
+
+    #[test]
+    fn a_message_that_waits_is_dropped_when_its_connection_goes_or_a_newer_one_is_told() {
+        let jingles = ("j", JINGLES, "");
+        let output = (HANGS, LOCAL_OUTPUT_MODULE_ID, "");
+        let mut plugins = to_an_output();
+        let effect = vec![port("sc", PortKind::Sidechain, &[MIXER])];
+        plugins
+            .read
+            .insert(EFFECT.to_owned(), plugin(false, effect));
+        plugins.installed.extend([EFFECT, MIXER].map(str::to_owned));
+        for (windows, newer) in [
+            (
+                &[jingles][..],
+                Some("The sound of Jingles now goes to Monitor."),
+            ),
+            (&[output], None),
+            (
+                &[jingles, output, ("m", MIXER, "")],
+                Some("com.alice.effect now gets the sound of com.alice.mixer."),
+            ),
+        ] {
+            let runtime = runtime();
+            let told = Told::on("en", runtime.handle().clone());
+            told.follow(&with_plugins(&[jingles], &plugins));
+            assert_eq!(told.follow(&with_plugins(&[jingles, output], &plugins)), []);
+
+            let texts = told.follow(&with_plugins(windows, &plugins)).into_iter();
+            assert_eq!(texts.map(|(_, text)| text).next().as_deref(), newer);
+            runtime.block_on(async { sleep(DEVICE_LIMIT + 10 * DEVICE_PACE).await });
+
+            let toasts = open_toasts(&told.store).len();
+            assert_eq!(toasts, newer.iter().count(), "after {newer:?}");
+        }
+    }
+
+    #[test]
+    fn a_local_output_is_called_after_its_device_unless_it_has_a_name_of_its_own() {
+        let plugins = to_an_output();
+        let jingles = ("j", JINGLES, "");
+        for (output, name) in [
+            (
+                (PHONES, LOCAL_OUTPUT_MODULE_ID, ""),
+                "Local Output: Headphones",
+            ),
+            ((PHONES, LOCAL_OUTPUT_MODULE_ID, "DJ"), "Local Output: DJ"),
+            (("unpicked", LOCAL_OUTPUT_MODULE_ID, ""), "Local Output"),
+        ] {
+            let told = Told::in_language("en");
+            assert_eq!(told.follow(&with_plugins(&[jingles], &plugins)), []);
+            let moved = told.follow(&with_plugins(&[jingles, output], &plugins));
+
+            let text = format!("The sound of Jingles now goes to {name}.");
+            assert_eq!(moved, [(json!(MOVED), text)]);
+        }
     }
 
     #[test]

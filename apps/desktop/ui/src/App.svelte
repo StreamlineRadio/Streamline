@@ -2,7 +2,11 @@
 	import { DECK_INTERFACE } from '@streamline/module-deck';
 	import { Encoders, EncodersState } from '@streamline/module-encoders';
 	import { COMPACT_VIEW } from '@streamline/module-library';
-	import { LOCAL_OUTPUT_INTERFACE } from '@streamline/module-local-output';
+	import {
+		LOCAL_OUTPUT_INTERFACE,
+		outputTitle,
+		readLocalOutputState
+	} from '@streamline/module-local-output';
 	import { onMount } from 'svelte';
 	import logo from './assets/logo.svg';
 	import {
@@ -17,7 +21,7 @@
 		type OpenToast,
 		type SettingsForm_Serialize as SettingsForm
 	} from './lib/bindings';
-	import { AUDIO_CLOCK_INTERFACE, type ClockDevice } from './lib/audio-clock';
+	import { AUDIO_CLOCK_INTERFACE, hasAudioEngine, type ClockDevice } from './lib/audio-clock';
 	import DialogHost from './lib/DialogHost.svelte';
 	import HostMenuBar from './lib/HostMenuBar.svelte';
 	import HostStatusBar from './lib/HostStatusBar.svelte';
@@ -147,11 +151,22 @@
 		return !moduleSwitch || (moduleSwitch.enabled && !moduleSwitch.hidden);
 	}
 
+	/**
+	 * What a window is called after the name of its module: the name that the user or the app gave it,
+	 * and otherwise the device of a Local Output. `undefined` while that device isn't known yet.
+	 */
+	function ownTitleOf({ id, moduleId, title }: ModuleInstance) {
+		if (title || moduleId !== LOCAL_OUTPUT_MODULE_ID || !hasAudioEngine(store)) return title;
+		return outputTitle(readLocalOutputState(store.state(id, LOCAL_OUTPUT_INTERFACE)));
+	}
+
 	/** A plugin that isn't installed any more still says its name in its window. */
 	function titleOf(moduleWindow: ModuleInstance) {
 		const { id, moduleId } = moduleWindow;
+		const title = ownTitleOf(moduleWindow) ?? '';
 		const missing = store.state(id, 'streamline:module@1') as ModuleState | undefined;
-		return windowTitle(moduleWindow, moduleSwitches?.[moduleId]?.name ?? missing?.name);
+		const name = moduleSwitches?.[moduleId]?.name ?? missing?.name;
+		return windowTitle({ moduleId, title }, name);
 	}
 
 	/** The device of an output closes with the last window that plays on it. */
@@ -255,6 +270,7 @@
 		<WindowManager
 			bind:this={windowManager}
 			{titleOf}
+			isTitleKnown={(moduleWindow) => ownTitleOf(moduleWindow) !== undefined}
 			{closingNote}
 			{isShown}
 			{modules}

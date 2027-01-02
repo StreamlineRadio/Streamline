@@ -8,16 +8,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use cpal::{DeviceId, HostId};
+pub(crate) use streamline_core::device_names::Direction;
 
 use crate::clock::ClockState;
 use crate::device::DeviceError;
 use crate::device_list::Listing;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Direction {
-    Output,
-    Input,
-}
 
 /// A device from when it is plugged in until it is unplugged.
 #[derive(Clone, Debug, PartialEq, Eq)]

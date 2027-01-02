@@ -93,7 +93,7 @@ describe('the first run', () => {
 			'Deck: A',
 			'Encoders',
 			'Library',
-			'Local Output'
+			'Local Output: no device'
 		]);
 		assert.deepEqual(
 			windows.filter(({ isFilled }) => !isFilled).map(({ title }) => title),
@@ -223,7 +223,7 @@ describe('the first run, and then the app in another language', () => {
 			'Bibliotheek',
 			'Deck: A',
 			'Encoders',
-			'Lokale uitvoer'
+			'Lokale uitvoer: geen uitvoerapparaat'
 		]);
 		const [layout, ...others] = await layouts();
 		assert.equal(others.length, 0);
@@ -238,7 +238,7 @@ describe('the first run, and then the app in another language', () => {
 			'Deck: A',
 			'Encoders',
 			'Library',
-			'Local Output'
+			'Local Output: no device'
 		]);
 		const [layout, ...others] = await layouts();
 		assert.equal(others.length, 0);

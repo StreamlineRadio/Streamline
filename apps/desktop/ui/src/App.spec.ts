@@ -27,6 +27,7 @@ const {
 	layoutAddInstance,
 	layoutList,
 	layoutRemoveInstance,
+	layoutRenameInstance,
 	layoutSwitch,
 	encoderList,
 	encoderSave,
@@ -55,6 +56,7 @@ const {
 	layoutAddInstance: vi.fn(),
 	layoutList: vi.fn(),
 	layoutRemoveInstance: vi.fn(async () => null),
+	layoutRenameInstance: vi.fn(async (_instanceId: string, title: string) => title),
 	layoutSwitch: vi.fn(async () => true),
 	encoderList: vi.fn(),
 	encoderSave: vi.fn(),
@@ -86,6 +88,7 @@ vi.mock('./lib/bindings', () => ({
 		layoutAddInstance,
 		layoutList,
 		layoutRemoveInstance,
+		layoutRenameInstance,
 		layoutSwitch,
 		encoderList,
 		encoderSave,
@@ -729,6 +732,129 @@ describe('App', () => {
 
 			expect(screen.getByRole('region', { name: 'Deck: B' })).toBeInTheDocument();
 			expect(texts).toEqual({ deck: new Set(['Drop a song here']), output: new Set(['']) });
+		});
+	});
+
+	describe('the title of a Local Output', () => {
+		const OUTPUT = 'streamline:local-output@1';
+		const PENDING = '[data-title-pending]';
+		const output = (id: string, title = '') => ({
+			...deckLayout.instances[0],
+			id,
+			moduleId: 'streamline.local-output',
+			title
+		});
+		const headphones = {
+			deviceId: 'pipewire:headphones',
+			deviceName: 'Headphones',
+			status: 'open',
+			volume: 1
+		};
+		const noDevice = { deviceId: null, deviceName: null, status: 'none', volume: 1 };
+		const clock = { instance: 'audio-clock', interface: 'streamline:audio-clock@1', state: {} };
+		let seq: number;
+
+		async function hostSends(instance: string, changes: object) {
+			seq += 1;
+			subscriptions[0][0].onmessage([
+				{ kind: 'patch', epoch: 1, seq, instance, interface: OUTPUT, changes }
+			]);
+			await tick();
+		}
+
+		async function open(windows: object[], outputs: Record<string, object>, engine = [clock]) {
+			seq = 1;
+			layoutActive.mockResolvedValue({ ...deckLayout, instances: windows });
+			render(App);
+			await vi.waitFor(() => expect(subscriptions).toHaveLength(1));
+			const states = Object.entries(outputs).map(([instance, state]) => ({
+				instance,
+				interface: OUTPUT,
+				state
+			}));
+			const entries = [switches({}), ...engine, ...states];
+			subscriptions[0][0].onmessage([{ kind: 'snapshot', epoch: 1, seq, entries }]);
+			return vi.waitFor(() => {
+				const shown = [...document.querySelectorAll<HTMLElement>('[data-window-id]')];
+				expect(shown).toHaveLength(windows.length);
+				return shown;
+			});
+		}
+
+		it('has the device, unless the user gave the window a name', async () => {
+			const [unnamed, named] = await open([output('a'), output('b', 'Booth')], {
+				a: headphones,
+				b: { ...headphones, deviceName: 'Speakers' }
+			});
+
+			expect(unnamed).toHaveAccessibleName('Local Output: Headphones');
+			expect(within(unnamed).getByText('Local Output: Headphones')).toBeInTheDocument();
+			expect(named).toHaveAccessibleName('Local Output: Booth');
+			await hostSends('b', { status: 'missing' });
+			expect(named).toHaveAccessibleName('Local Output: Booth');
+		});
+
+		it('follows the device: another one, a missing one and none', async () => {
+			const [moduleWindow] = await open([output('a')], { a: headphones });
+
+			await hostSends('a', { deviceId: 'pipewire:usb', deviceName: 'USB Audio (2)' });
+			expect(moduleWindow).toHaveAccessibleName('Local Output: USB Audio (2)');
+			await hostSends('a', { status: 'missing' });
+			expect(moduleWindow).toHaveAccessibleName('Local Output: USB Audio (2) (missing)');
+			await hostSends('a', { status: 'opening' });
+			expect(moduleWindow).toHaveAccessibleName('Local Output: USB Audio (2)');
+			await hostSends('a', noDevice);
+			expect(moduleWindow).toHaveAccessibleName('Local Output: no device');
+			expect(moduleWindow.querySelector(PENDING)).toBeNull();
+		});
+
+		it('stays away until the device is known, so that nobody sees half a title', async () => {
+			const [moduleWindow] = await open([output('a'), output('b', 'Booth')], {});
+			const pending = () => [...document.querySelectorAll(PENDING)].map((it) => it.textContent);
+			expect(pending()).toEqual(['Local Output']);
+
+			await hostSends('a', { ...noDevice, status: 'opening' });
+			expect(pending()).toEqual(['Local Output']);
+			expect(moduleWindow).toHaveAccessibleName('Local Output');
+			await hostSends('a', headphones);
+
+			expect(pending()).toEqual([]);
+			expect(moduleWindow).toHaveAccessibleName('Local Output: Headphones');
+		});
+
+		it('is there at once when the app has no audio engine', async () => {
+			const [moduleWindow] = await open([output('a')], {}, []);
+
+			expect(moduleWindow).toHaveAccessibleName('Local Output');
+			expect(moduleWindow.querySelector(PENDING)).toBeNull();
+		});
+
+		it('comes back when the user empties the name, which the field says already', async () => {
+			const [moduleWindow] = await open([output('a', 'Booth')], { a: headphones });
+			await fireEvent.dblClick(within(moduleWindow).getByText('Local Output: Booth'));
+			const field = within(moduleWindow).getByRole('textbox', { name: 'Window name' });
+			expect(field).toHaveValue('Booth');
+			expect(field).toHaveAttribute('placeholder', 'Local Output: Headphones');
+
+			await fireEvent.input(field, { target: { value: '' } });
+			await fireEvent.keyDown(field, { key: 'Enter' });
+
+			expect(moduleWindow).toHaveAccessibleName('Local Output: Headphones');
+		});
+
+		it('is what the question before closing the window says too', async () => {
+			const [moduleWindow] = await open([output('a'), output('b')], {
+				a: headphones,
+				b: { ...headphones, status: 'missing' }
+			});
+
+			await fireEvent.click(within(moduleWindow).getByRole('button', { name: 'Close window' }));
+
+			const dialog = await screen.findByRole('dialog');
+			expect(within(dialog).getByText('Local Output: Headphones')).toBeInTheDocument();
+			expect(within(dialog).getByRole('alert')).toHaveTextContent(
+				'This is the only window that plays on Headphones.'
+			);
 		});
 	});
 

@@ -4,6 +4,7 @@
 	"local_output_device_default": "{device} (standaard)",
 	"local_output_device_missing": "{device} (ontbreekt)",
 	"local_output_device_none": "Geen uitvoerapparaat",
+	"local_output_title_no_device": "geen uitvoerapparaat",
 	"local_output_no_engine": "Geen audio-engine, dus hier speelt niets af.",
 	"local_output_status_missing": "Apparaat ontbreekt. De stream gaat door.",
 	"local_output_status_none": "Geen uitvoerapparaat. De stream gaat door.",

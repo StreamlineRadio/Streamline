@@ -11,6 +11,9 @@
 //! | Library | only its windows go, the library itself is part of the app |
 //! | Microphone | its devices close, and with them goes the sign of the system that the app listens |
 //!
+//! A module that is hidden runs on, but a microphone that is on air goes off: nothing would show that it
+//! is, and there is no button to let go of.
+//!
 //! Each Local Output window plays on a device of its own choice, so this computer also plays nothing
 //! while the layout has no such window. A microphone goes by its window in the same way. The app can be
 //! without the Microphone module, and then a window of it opens no device.
@@ -100,9 +103,9 @@ impl ModuleSwitches {
         switches
     }
 
-    /// Turns a module on or off. A Deck that plays, Encoders that are on air and a Local Output
-    /// with a window and an open device ask first. False when the user kept the module on, or when
-    /// nothing showed the question.
+    /// Turns a module on or off. A Deck that plays, Encoders that are on air, a Local Output with a
+    /// window and an open device and a Microphone that is on air ask first. False when the user kept
+    /// the module on, or when nothing showed the question.
     pub async fn set_enabled(
         self: &Arc<Self>,
         module_id: String,
@@ -127,8 +130,18 @@ impl ModuleSwitches {
         hidden: bool,
     ) -> Result<(), SwitchError> {
         let _changing = self.changing.lock().await;
-        let lifecycle = Arc::clone(&self.lifecycle);
-        blocking(move || lifecycle.set_hidden(&module_id, hidden)).await
+        let switches = Arc::clone(self);
+        blocking(move || {
+            switches.lifecycle.set_hidden(&module_id, hidden)?;
+            if hidden
+                && module_id == MICROPHONE_MODULE_ID
+                && let Some(audio_engine) = &switches.audio_engine
+            {
+                audio_engine.microphones().end_all_turns();
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Has this layout take over as the open one, unless it is that already. The streams and recordings go
@@ -252,6 +265,7 @@ impl ModuleSwitches {
             let audio_engine = self.audio_engine.as_ref();
             audio_engine.is_some_and(|audio_engine| audio_engine.outputs().may_play())
         };
+        let microphones = self.microphones_on_air();
         let (title_key, message_key) = match module_id {
             DECK_MODULE_ID if self.deck_plays() => {
                 ("module_off_deck_title", "module_off_deck_message")
@@ -263,9 +277,14 @@ impl ModuleSwitches {
                 "module_off_local_output_title",
                 "module_off_local_output_message",
             ),
+            MICROPHONE_MODULE_ID if !microphones.is_empty() => (
+                "module_off_microphone_title",
+                "module_off_microphone_message",
+            ),
             _ => return true,
         };
-        let question = Dialog::new(title_key, message_key, CANCEL);
+        let question = Dialog::new(title_key, message_key, CANCEL)
+            .param("microphones", microphones.join(", "));
         let question = if module_id == LOCAL_OUTPUT_MODULE_ID {
             question.danger_button(TURN_OFF, "module_off_confirm")
         } else {
@@ -1396,6 +1415,8 @@ pub(crate) mod tests {
             "module_off_encoders_message",
             "module_off_local_output_title",
             "module_off_local_output_message",
+            "module_off_microphone_title",
+            "module_off_microphone_message",
             "module_off_confirm",
             "module_off_cancel",
             "layout_switch_title",
@@ -1773,7 +1794,7 @@ pub(crate) mod tests {
 
         fixture.wait_for_microphones(1);
         fixture.microphones().lock_on_air(&window_id).unwrap();
-        fixture.set_enabled(MICROPHONE_MODULE_ID, false);
+        fixture.turn_off_and_answer(MICROPHONE_MODULE_ID, TURN_OFF);
         fixture.set_enabled(MICROPHONE_MODULE_ID, true);
         assert_eq!(fixture.microphone(&window_id)["isLive"], false);
 
@@ -1836,6 +1857,34 @@ pub(crate) mod tests {
         assert_eq!(fixture.switch_to("main"), true);
         fixture.wait_for_microphones(1);
         assert_eq!(fixture.switch_to("other"), true, "it rests");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn turning_off_the_microphones_asks_only_while_one_is_on_air_and_names_it() {
+        let devices = TestDevices::with_microphones(&["speakers"], &["desk"]);
+        let (fixture, window_id) = with_a_microphone_on_air(&devices);
+        let args = json!({"instanceId": window_id, "title": "Studio"});
+        invoke(&fixture.window, "layout_rename_instance", args);
+        let turn_off = || fixture.set_enabled(MICROPHONE_MODULE_ID, false);
+
+        let (kept, question) = fixture.answer(turn_off, CANCEL);
+
+        assert_eq!(kept, json!(false));
+        assert_eq!(question["messageKey"], "module_off_microphone_message");
+        let module = ui_messages::text(ui_messages::language(), "module_microphone");
+        let named = json!({"microphones": format!("{module}: Studio")});
+        assert_eq!(question["params"], named);
+        assert_eq!(fixture.microphone(&window_id)["isLive"], true, "it goes on");
+
+        let turned_off = fixture.turn_off_and_answer(MICROPHONE_MODULE_ID, TURN_OFF);
+
+        assert_eq!(turned_off, json!(true));
+        assert_eq!(fixture.microphones().on_air(), [""; 0]);
+        fixture.wait_for_microphones(0);
+        fixture.set_enabled(MICROPHONE_MODULE_ID, true);
+        fixture.wait_for_microphones(1);
+        assert_eq!(turn_off(), json!(true), "it is off air");
     }
 
     #[test]
@@ -1955,6 +2004,33 @@ pub(crate) mod tests {
         assert_eq!(hidden, Value::Null);
         assert!(fixture.decks.decks.is_playing());
         assert_eq!(fixture.deck_state()["available"], true);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn hiding_the_microphones_takes_them_off_air_and_they_stay_off_when_they_show_again() {
+        let devices = TestDevices::with_microphones(&["speakers"], &["desk"]);
+        let (fixture, window_id) = with_a_microphone_on_air(&devices);
+        let set_hidden = |module_id: &str, hidden: bool| {
+            let args = json!({"moduleId": module_id, "hidden": hidden});
+            assert_eq!(
+                invoke(&fixture.window, "module_set_hidden", args),
+                Value::Null
+            );
+        };
+
+        set_hidden(DECK_MODULE_ID, true);
+        set_hidden(MICROPHONE_MODULE_ID, false);
+        assert_eq!(fixture.microphone(&window_id)["isLive"], true);
+
+        for hidden in [true, false] {
+            set_hidden(MICROPHONE_MODULE_ID, hidden);
+            let state = fixture.microphone(&window_id);
+            assert_eq!(
+                (&state["isLive"], &state["isLocked"], &state["status"]),
+                (&json!(false), &json!(false), &json!("open"))
+            );
+        }
     }
 
     #[test]

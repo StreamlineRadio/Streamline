@@ -235,6 +235,8 @@
 	"module_off_encoders_message": "You are on air. If you turn the Encoders off, the stream stops.",
 	"module_off_local_output_title": "Turn off the Local Output",
 	"module_off_local_output_message": "If you turn the Local Output off, this computer goes silent. The stream goes on.",
+	"module_off_microphone_title": "Turn off the Microphone",
+	"module_off_microphone_message": "A microphone is live ({microphones}). If you turn the Microphone module off, it goes silent at once.",
 	"module_off_confirm": "Turn off",
 	"module_off_cancel": "Cancel",
 	"window_title": "{name}: {title}",

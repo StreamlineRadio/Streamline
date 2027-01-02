@@ -349,11 +349,14 @@ export const commands = {
 	moduleDragInput: (windowId: string, options?: InvokeOptions) => __TAURI_INVOKE<DragInput_Serialize>("module_drag_input", { windowId }, options),
 	/**
 	 * Turns a module on or off. Its windows go away and come back in their place. Returns false when
-	 * the module stays on, because the user said no: turning off a Deck that plays or Encoders that
-	 * are on air asks first.
+	 * the module stays on, because the user said no: turning off a Deck that plays, Encoders that are
+	 * on air, a Local Output with a window and an open device or a Microphone that is on air asks first.
 	 */
 	moduleSetEnabled: (moduleId: string, enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("module_set_enabled", { moduleId, enabled }, options),
-	/** Hides the windows of a module, which runs on, or shows them in their place again. */
+	/**
+	 * Hides the windows of a module, which runs on, or shows them in their place again. A microphone that
+	 * is on air goes off when its window hides.
+	 */
 	moduleSetHidden: (moduleId: string, hidden: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("module_set_hidden", { moduleId, hidden }, options),
 	/**
 	 * Starts the module in this window again after it stopped. `window_id` can also be the id of a

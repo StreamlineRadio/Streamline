@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { startApp, type RunningApp } from './app.ts';
 import { isRecord } from './dev-inspect.ts';
+import { windowShowsDialog } from './dialogs.ts';
 import { ignoreFocusLossOfTheSystem } from './focus-loss.ts';
 import { fieldsWithoutValue, problemsOf, type Sent } from './sent-types.ts';
 import { canRunSoundServer, OUTPUT_NAME, SoundServer } from './sound-server.ts';
@@ -243,6 +244,47 @@ describe('the window of a microphone', { skip: !hasSoundServer }, () => {
 		await rpc('layout_switch', { layoutId: 'main' });
 
 		await waitForState({ isLive: false, isLocked: false, status: 'open' });
+	});
+
+	it('asks before its module is turned off while it is live, and then goes off air', async () => {
+		const setEnabled = (enabled: boolean) =>
+			rpc('module_set_enabled', { moduleId: 'streamline.microphone', enabled });
+		const turnOffAndPress = async (label: string) => {
+			const answered = setEnabled(false);
+			await waitUntil('the question', () => windowShowsDialog(app.ui));
+			const question = await textOf('[role="dialog"] p');
+			assert.ok(question.includes(`Microphone: ${DESK}`), question);
+			await run(
+				`[...document.querySelectorAll('[role="dialog"] button')]
+					.find((button) => button.textContent.trim() === arguments[0])
+					.click();
+				return null;`,
+				label
+			);
+			return answered;
+		};
+		await lock();
+
+		assert.equal(await turnOffAndPress('Cancel'), false);
+		assert.equal((await microphone())?.isLive, true);
+
+		assert.equal(await turnOffAndPress('Turn off'), true);
+		await waitUntil('no microphone', async () => (await microphone()) === undefined);
+
+		await setEnabled(true);
+		await waitForState({ isLive: false, isLocked: false, status: 'open' });
+	});
+
+	it('goes off air when its windows are hidden, and is off air when they show again', async () => {
+		const setHidden = (hidden: boolean) =>
+			rpc('module_set_hidden', { moduleId: 'streamline.microphone', hidden });
+		await lock();
+
+		await setHidden(true);
+		await waitForState({ isLive: false, isLocked: false, status: 'open' });
+
+		await setHidden(false);
+		await waitForStatus('Off air.');
 	});
 
 	it('goes off air when its device goes, and is off air when that is back', async () => {

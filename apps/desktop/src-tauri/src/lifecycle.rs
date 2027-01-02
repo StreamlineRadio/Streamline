@@ -172,6 +172,10 @@ fn build_then_show<R: Runtime, M: Manager<R>>(
 /// microphone goes off air: nobody can let go of its button any more, or see that it is on.
 fn forget_the_page<R: Runtime>(app: &AppHandle<R>) {
     app.state::<Arc<Dialogs>>().close_all();
+    take_microphones_off_air(app);
+}
+
+fn take_microphones_off_air<R: Runtime>(app: &AppHandle<R>) {
     if let Some(audio_engine) = app.state::<Option<Arc<AudioEngine>>>().inner() {
         audio_engine.microphones().end_all_turns();
     }
@@ -311,6 +315,8 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
         }
         // A quit of macOS's own menu asks for no exit first.
         RunEvent::Exit => {
+            // The encoders stop after stages that can take seconds.
+            take_microphones_off_air(app);
             window_place::read(app);
             app.state::<Lifecycle>().shutdown();
         }
@@ -371,8 +377,12 @@ mod tests {
     use super::*;
     use std::panic::resume_unwind;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    #[cfg(debug_assertions)]
+    use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+    #[cfg(debug_assertions)]
+    use streamline_broadcast::audio::RunningEngine;
     #[cfg(debug_assertions)]
     use streamline_broadcast::microphones::{MicrophoneSettings, MicrophoneWindow};
     #[cfg(debug_assertions)]
@@ -389,6 +399,7 @@ mod tests {
     fn ready_and_exit_drive_the_lifecycle() {
         let app = tauri::test::mock_builder()
             .manage(Lifecycle::new())
+            .manage(None::<Arc<AudioEngine>>)
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
         let handle = app.handle();
@@ -726,14 +737,13 @@ mod tests {
         assert!(answer.blocking_recv().is_err());
     }
 
-    #[test]
+    /// An app with the Microphone windows `desk` and `headset`. The engine stops when it is dropped.
     #[cfg(debug_assertions)]
-    fn a_page_that_is_gone_leaves_no_microphone_on_air() {
+    fn app_with_microphones() -> (App<MockRuntime>, RunningEngine) {
         let store = Arc::new(Store::new(1));
         let toasts = Arc::new(Toasts::new(Arc::clone(&store)));
         let devices = TestDevices::with_microphones(&["speakers"], &["desk", "headset"]);
         let audio_engine = devices.engine(&store, &toasts);
-        let microphones = audio_engine.microphones();
         let windows = ["desk", "headset"].map(|name| MicrophoneWindow {
             id: name.to_owned(),
             settings: MicrophoneSettings {
@@ -741,13 +751,21 @@ mod tests {
                 ..MicrophoneSettings::default()
             },
         });
-        microphones.follow(windows.to_vec());
+        audio_engine.microphones().follow(windows.to_vec());
         let app = tauri::test::mock_builder()
+            .manage(Lifecycle::new())
             .manage(Arc::new(Dialogs::new(store)))
             .manage(Some(Arc::clone(&audio_engine)))
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app builds");
-        let app = app.handle();
+        (app, audio_engine)
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_page_that_is_gone_leaves_no_microphone_on_air() {
+        let (app, audio_engine) = app_with_microphones();
+        let (app, microphones) = (app.handle(), audio_engine.microphones());
         // A web process that crashes does the same as these, without an event to fake here.
         let ends: [fn(&AppHandle<MockRuntime>); 2] = [
             |app| on_main_page_load(app, PageLoadEvent::Started),
@@ -764,6 +782,25 @@ mod tests {
 
             assert_eq!(microphones.on_air(), [""; 0]);
         }
+    }
+
+    /// The streams go on until the stages before theirs are done, and those can hang for seconds.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_quit_takes_every_microphone_off_air_before_its_first_stage() {
+        let (app, audio_engine) = app_with_microphones();
+        let microphones = Arc::clone(audio_engine.microphones());
+        microphones.ptt_down("desk").unwrap();
+        microphones.lock_on_air("headset").unwrap();
+        let (sender, on_air_in_first_stage) = mpsc::channel();
+        app.state::<Lifecycle>()
+            .on_shutdown(ShutdownStage::Jobs, "jobs", move || {
+                sender.send(microphones.on_air()).unwrap();
+            });
+
+        on_run_event(app.handle(), RunEvent::Exit);
+
+        assert_eq!(on_air_in_first_stage.recv().unwrap(), [""; 0]);
     }
 
     #[test]

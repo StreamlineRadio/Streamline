@@ -30,10 +30,14 @@ Talking is a turn: of the button in the window, of a lock, or of a plugin that s
 | A plugin stops, crashes or is turned off                                        | The host, for the turns that this plugin began and that nobody took over                                                                |
 | The device goes, or the system keeps it from the app                            | The engine, after a second at most                                                                                                      |
 | The window closes, its module is turned off, or the user goes to another layout | The host, with the microphone itself. At a switch it goes silent at the start, and doesn't fade out with the songs over the next second |
+| The user hides the windows of the module                                        | The host, for every microphone, also those that a plugin holds: no window shows any more that they are on                               |
+| The app quits                                                                   | The host, before the first step of the quit. The streams go on until the encoders stop, and that can be seconds later                   |
 
 None of them is undone by itself. A microphone that is back, in whatever way, is off air.
 
 The question before a layout switch on air or during a recording names the microphones that someone talks on, and comes for a microphone alone too.
+
+Turning the module off while someone talks asks first too, with the same names, also when nothing streams or records. A plugin can still put a microphone on air while its window is hidden.
 
 ### Two ports
 

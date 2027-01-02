@@ -235,6 +235,8 @@
 	"module_off_encoders_message": "Er wordt uitgezonden. Als je de Encoders uitzet, stopt de uitzending.",
 	"module_off_local_output_title": "Lokale uitvoer uitzetten",
 	"module_off_local_output_message": "Als je de Lokale uitvoer uitzet, wordt het stil op deze computer. De uitzending gaat door.",
+	"module_off_microphone_title": "Microfoon uitzetten",
+	"module_off_microphone_message": "Er is een microfoon live ({microphones}). Als je de module Microfoon uitzet, valt die meteen stil.",
 	"module_off_confirm": "Uitzetten",
 	"module_off_cancel": "Annuleren",
 	"window_title": "{name}: {title}",

@@ -308,22 +308,14 @@ fn a_ninth_piece_of_work_doesnt_start_and_the_instance_hears_why() {
 
 /// As after days on air, when it never drops the values of work that ended.
 #[test]
-fn an_instance_that_keeps_too_many_values_goes_on_and_hears_why_nothing_starts() {
-    const KEPT: usize = 4_096;
+fn an_instance_that_keeps_the_values_of_ended_work_can_start_more() {
     let rig = Rig::headless("com.alice.keeps-all");
-    let ended = format!("{KEPT}\ninstance id\n");
-    assert_eq!(rig.act("start work often", &ended), ok(""));
+    assert_eq!(rig.act("start work often", "5000\ncount words\na"), ok(""));
     // Those that did start also sent something.
-    rig.heard(KEPT + AT_ONCE);
+    rig.heard(5_000 + AT_ONCE);
 
-    let one_more = rig.work("log", "one more");
-
-    let why =
-        "the module keeps 4096 values of background work, and has to drop those of work that ended";
-    assert_eq!(rig.heard(1), [format!("{one_more} failed: {why}")]);
-    assert_eq!(rig.said().len(), 0);
-    rig.stop_work();
-    assert_eq!(rig.answer_of_work("count words", "a"), "a 1");
+    assert_eq!(rig.answer_of_work("count words", "a b"), "a 1, b 1");
+    rig.assert_goes_on(&rig.module_id);
 }
 
 /// The host has all of that in its memory.

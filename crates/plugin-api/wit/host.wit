@@ -342,8 +342,7 @@ interface background {
 	/// the same functions in the same places.
 	///
 	/// An instance has 8 at most, and work counts until `ended` or until it is dropped. One more doesn't
-	/// start, and work for which there is too little memory doesn't either. The same goes for an instance
-	/// that keeps 4096 values of `work`, with those of work that ended. `ended` then says so.
+	/// start, and work for which there is too little memory doesn't either. `ended` then says so.
 	start: func(entry: u32, function: u32, value: list<u8>) -> work;
 	/// Only for the copy, and it ends an instance that calls it itself. Gives something to `sent` of the
 	/// instance, which gets everything in order.

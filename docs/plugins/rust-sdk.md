@@ -466,7 +466,7 @@ impl Module for Sizes {
 
 All that the work sends arrives, and in that order. `background_ended` comes last, with the error of your function if it gave one. When you drop the work yourself, you hear nothing of it after that. `work` is the `id()` of the `Background`, for when you have more than one.
 
-Drop the `Background` also when its work ended. When you have a list of them, take it out in `background_ended`:
+It is good practice to drop the `Background` when its work ended. When you have a list of them, take it out in `background_ended`:
 
 ```rust
 self.works.retain(|one| one.id() != work);
@@ -486,7 +486,7 @@ The other way around, only work can call `background::send`. When your plugin it
 These are the limits:
 
 - An instance can have 8 pieces of work at once. One more doesn't start, and `background_ended` says so. Work counts until you heard that it ended, or until you drop it. In `self.recording = Some(background::start(...))` Rust starts the new one before it drops the old one. So with 8 of them, set it to `None` first.
-- An instance can keep 4096 values of `Background`, with those of work that ended. After that nothing starts, and `background_ended` says so. Starting over 65,536 pieces in one call ends the instance.
+- Starting over 65,536 pieces in one call ends the instance.
 - The 128 MiB of memory are for the instance and its work together. Every piece takes what your plugin has when it starts, which is a little over 1 MiB for most plugins. When there is too little left, the work doesn't start and `background_ended` says so.
 - A piece of work gets half a processor core. When it computes more, it waits for its next turn. All plugins share one core, so 8 pieces that compute all the time get less than that.
 - It can go on for as long as you like. But when it computes for 10 seconds without calling the app, the app stops your instance, as it does with a command that takes too long. Reading the clock and printing count as a call too.

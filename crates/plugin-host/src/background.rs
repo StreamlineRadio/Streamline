@@ -24,8 +24,6 @@ pub(crate) const BACKGROUND_LISTENER: &str = "streamline:host/background-listene
 
 /// How much of it an instance has at once.
 const AT_ONCE: usize = 8;
-/// How many values of it an instance can keep, with those of work that ended. Then nothing starts.
-const KEPT: usize = 4_096;
 /// How much can wait for the instance to hear that it ended, also when it didn't start. One that starts
 /// more in one call ends, because the host has all of it in its memory.
 const UNHEARD: usize = 65_536;
@@ -47,10 +45,7 @@ pub(crate) fn link(linker: &mut Linker<InstanceState>) -> wasmtime::Result<()> {
         ResourceType::host::<Work>(),
         |mut store, work_id| {
             let dropped = match &mut store.data_mut().role {
-                Role::Instance(works) => {
-                    works.values -= 1;
-                    works.unheard.remove(&work_id)
-                }
+                Role::Instance(works) => works.unheard.remove(&work_id),
                 Role::BackgroundWork(_) => None,
             };
             Box::new(async move {
@@ -90,9 +85,7 @@ pub(crate) enum Role {
 /// The background work of an instance.
 pub(crate) struct Works {
     logic: Logic,
-    /// How many the instance didn't drop yet.
-    values: usize,
-    /// The ones of those that it didn't hear the end of yet.
+    /// What the instance didn't drop, and didn't hear the end of yet.
     unheard: HashMap<u32, Unheard>,
     last_id: u32,
     /// Has a permit for each that can still start.
@@ -141,7 +134,6 @@ impl Works {
         let (crashed, has_crashed) = mpsc::channel(1);
         let works = Works {
             logic,
-            values: 0,
             unheard: HashMap::new(),
             last_id: 0,
             places: Arc::new(Semaphore::new(AT_ONCE)),
@@ -211,8 +203,6 @@ fn start(caller: &mut InstanceState, job: Job) -> wasmtime::Result<Resource<Work
             format!("the module starts over {UNHEARD} pieces of background work in one go");
         return Err(wasmtime::Error::msg(problem));
     }
-    let keeps_too_many = works.values >= KEPT;
-    works.values += 1;
     works.last_id += 1;
     let work_id = works.last_id;
     let number = works.next_number.fetch_add(1, Ordering::Relaxed);
@@ -223,11 +213,7 @@ fn start(caller: &mut InstanceState, job: Job) -> wasmtime::Result<Resource<Work
     };
     let (logic, crashed) = (works.logic.clone(), works.crashed.clone());
     let place = Arc::clone(&works.places).try_acquire_owned().ok();
-    let memory = if keeps_too_many {
-        Err(
-            "the module keeps 4096 values of background work, and has to drop those of work that ended",
-        )
-    } else if place.is_none() {
+    let memory = if place.is_none() {
         Err("an instance can have 8 pieces of background work at once")
     } else {
         let memory = caller.memory.for_a_copy(job.2.len() + ROOM_TO_START);

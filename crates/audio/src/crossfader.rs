@@ -281,8 +281,9 @@ impl Node for Crossfader {
         let mut frame = 0;
         for event in events_for(events, self.shared.target) {
             fader.fill(&mut gains[frame..event.offset]);
-            fader.take_event(event.action);
-            event.set_has_run(true);
+            if event.take() {
+                fader.take_event(event.action());
+            }
             frame = event.offset;
         }
         fader.fill(&mut gains[frame..]);

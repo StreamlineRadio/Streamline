@@ -270,7 +270,7 @@ pub(crate) mod tests {
     use serde_json::{Map, Value, json};
     #[cfg(debug_assertions)]
     use streamline_audio::tap::TapReader;
-    use streamline_broadcast::audio::RunningEngine;
+    use streamline_broadcast::audio::{EngineScheduler, RunningEngine};
     use streamline_broadcast::now_playing;
     use streamline_broadcast::test_host::null_engine;
     use streamline_core::layouts::{LIBRARY_MODULE_ID, LayoutError, ModuleInstance, SAVE_DEBOUNCE};
@@ -285,6 +285,7 @@ pub(crate) mod tests {
     #[cfg(debug_assertions)]
     use crate::deck::tests::write_song;
     use crate::deck::tests::{add_song, fixture, long_song};
+    use crate::plans::Plans;
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -368,6 +369,7 @@ pub(crate) mod tests {
                 toasts,
                 library: Mutex::new(streamline_db::open(&database).unwrap()),
                 cache_dir: directory.path().join("cache"),
+                plans: Plans::new(engine.scheduler()),
             });
             let decks = Arc::new(Decks::new(
                 shared,
@@ -462,6 +464,10 @@ pub(crate) mod tests {
 
         pub(crate) fn add_song(&self, path: &Path, title: &str) -> String {
             add_song(&self.database, path, title)
+        }
+
+        pub(crate) fn scheduler(&self) -> EngineScheduler {
+            self.engine.scheduler()
         }
 
         /// No song is looked up while this is held.

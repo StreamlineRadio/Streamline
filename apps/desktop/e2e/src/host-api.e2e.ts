@@ -11,6 +11,7 @@ import { waitUntil } from './wait.ts';
 
 const SHELL_TIMEOUT_MS = 30_000;
 const SONG_SECONDS = 60;
+const FRAMES_PER_SECOND = 48_000;
 const DECK = 'streamline.deck';
 const DECK_INTERFACE = 'streamline:deck@1';
 const REMOTE = 'com.example.remote';
@@ -244,6 +245,30 @@ describe('what a module does with hostApi, in the real app', () => {
 					async () => (await deckIn(windowId)).position === last
 				);
 			}
+		});
+
+		it('has the deck play from exactly the frame of the engine that it planned', async () => {
+			const secondsLeft = 5;
+			await rpc(windowId, 'seek', { seconds: SONG_SECONDS - secondsLeft });
+			await waitUntil(
+				'the seek',
+				async () => (await deckIn(windowId)).position === SONG_SECONDS - secondsLeft
+			);
+			const planIn = async (frames: number) => {
+				const answer = await ask(windowId, 'playIn', 'deck-1', frames);
+				assert.ok('value' in answer, JSON.stringify(answer));
+				return answer.value as { frame: number; plan: number };
+			};
+			const { plan } = await planIn(3600 * FRAMES_PER_SECOND);
+			const { frame } = await planIn(FRAMES_PER_SECOND);
+
+			const endsAt = await waitUntil('the start', async () => (await deckIn(windowId)).endsAt);
+
+			assert.equal(endsAt, frame + secondsLeft * FRAMES_PER_SECOND);
+			assert.equal((await deckIn(windowId)).isPlaying, true);
+			assert.deepEqual(await rpc(windowId, 'pause'), { value: null });
+			assert.deepEqual(await rpc(windowId, 'cancelPlan', { plan }), { value: true });
+			assert.deepEqual(await rpc(windowId, 'cancelPlan', { plan }), { value: false });
 		});
 
 		it('hears why a command is refused', async () => {

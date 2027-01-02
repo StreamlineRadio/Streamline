@@ -280,6 +280,19 @@ describe('hostApi in the page of a module', () => {
 		expect(end).toEqual({ id: show.id, kind: 'closeToast' });
 	});
 
+	it('gets the frame of the engine exactly, also after years, and hears that there is none', async () => {
+		const reads = [hostApi.engine.now(), hostApi.engine.now()];
+		const [first, second] = await asked(2);
+		expect(first).toEqual({ id: first.id, kind: 'engineNow' });
+
+		const afterAThousandYears = 48_000 * 31_557_600_000 + 1;
+		tell({ kind: 'answered', id: first.id, value: afterAThousandYears });
+		tell({ kind: 'refused', id: second.id, error: { kind: 'unavailable' } });
+
+		await expect(reads[0]).resolves.toBe(1_514_764_800_000_001);
+		await expect(reads[1]).rejects.toMatchObject({ name: 'HostError', kind: 'unavailable' });
+	});
+
 	it('names its window, and hears which name was free', async () => {
 		const named = hostApi.windowName.set('Headphones');
 		const free = hostApi.windowName.setFirstFree(['A', 'B']);
@@ -391,6 +404,7 @@ describe('hostApi in a dialog that the module opened', () => {
 	it('has what every page has and the dialog, and nothing of a window', () => {
 		expect(Object.keys(dialogApi).sort()).toEqual([
 			'dialog',
+			'engine',
 			'instanceId',
 			'language',
 			'rpc',
@@ -498,6 +512,7 @@ describe('hostApi in the settings dialog', () => {
 
 	it('has what every page has and the settings, and nothing of a window', () => {
 		expect(Object.keys(settingsApi).sort()).toEqual([
+			'engine',
 			'instanceId',
 			'language',
 			'rpc',

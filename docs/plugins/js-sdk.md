@@ -97,6 +97,23 @@ You get a map with the state of each instance by its id, at the start and after 
 
 Any field can be missing, as in a deck that couldn't start. That's why it is a `Partial`.
 
+This has the song of one deck [follow that of another](./interfaces.md#planning-on-a-frame) without a gap:
+
+```ts
+const DECK = 'streamline:deck@1';
+let planned: { frame: number; plan: Promise<number> } | undefined;
+
+followState(hostApi, DECK, (decks) => {
+	const frame = decks.get('deck-1')?.endsAt ?? undefined;
+	if (frame === planned?.frame) return;
+	void planned?.plan.then((plan) => hostApi.rpc('deck-2', DECK, 'cancelPlan', { plan }));
+	planned =
+		frame === undefined
+			? undefined
+			: { frame, plan: hostApi.rpc('deck-2', DECK, 'playAt', { frame }) };
+});
+```
+
 For events you still need `hostApi.state.subscribe`:
 
 ```ts
@@ -270,6 +287,7 @@ it('shows the count of the logic and asks for one more', async () => {
 | `answer(interface, command, (payload) => answer)` | What a command gives. Throw in there to refuse it                   |
 | `toasts`                                          | The [messages](./ui.md#messages) that are open                      |
 | `windowName`                                      | The [name](./ui.md#the-name-of-your-window) that your window has    |
+| `engineFrame`                                     | What `engine.now()` gives: 0 until you set it. `null` is no engine  |
 
 A command gives `null` until you say otherwise. `fakeHostApi` also takes `instanceId`, `language`, `messages`, `theme` and `liveFields`:
 

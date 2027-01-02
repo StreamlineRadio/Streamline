@@ -240,6 +240,19 @@ interface window-name {
 	set-first-free: func(names: list<string>) -> result<string, name-error>;
 }
 
+/// The audio engine, which every sound of the app goes through.
+interface engine {
+	enum engine-error {
+		/// The app runs without an audio engine, or is closing. It has no other one until it starts again.
+		unavailable,
+	}
+
+	/// The first frame that the engine hasn't rendered yet. It renders 48,000 a second, by the clock of the
+	/// sound device and not by that of the system, in blocks of 256. The count starts at 0 when the app
+	/// starts, only goes up, and goes on with another device.
+	now: func() -> result<u64, engine-error>;
+}
+
 /// Requests over HTTP and HTTPS. The app does them, with the encryption that its streams have and the
 /// certificates that the system trusts. Everything else about the network is in WASI.
 interface http {
@@ -409,6 +422,7 @@ world module {
 	import timers;
 	import messages;
 	import window-name;
+	import engine;
 	import http;
 	import folders;
 	import background;

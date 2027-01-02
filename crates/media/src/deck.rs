@@ -127,6 +127,8 @@ struct Shared {
     flush_done: AtomicU64,
     /// Where the audio after the requested flush starts in the song, in engine frames.
     flush_position: AtomicU64,
+    /// The load whose song that audio is of, or 0 when it is of none.
+    flush_song: AtomicU64,
     /// The song on the deck can play at the asked position. False while a seek runs.
     ready: AtomicBool,
     /// A load runs, up to and including the switch to its song.
@@ -195,6 +197,7 @@ impl DeckFeed {
     pub fn new() -> (DeckFeed, DeckOutput) {
         let (producer, consumer) = RingBuffer::new(2 * RING_FRAMES);
         let shared = Arc::new(Shared {
+            flush_song: AtomicU64::new(1),
             has_song: AtomicBool::new(true),
             ..Shared::default()
         });
@@ -205,6 +208,7 @@ impl DeckFeed {
         let mut output = DeckOutput::new(consumer, shared);
         // The switch to the song.
         output.flushes_seen = 1;
+        output.song = 1;
         feed.shared.flush_requested.store(1, Ordering::Release);
         (feed, output)
     }
@@ -225,6 +229,7 @@ pub struct DeckOutput {
     ring: Consumer<f32>,
     shared: Arc<Shared>,
     flushes_seen: u64,
+    song: u64,
     position: u64,
     /// Frames still to fade in, after a switch while playing, a ramp down or a `set_fade_in`.
     fade_in_left: usize,
@@ -440,6 +445,7 @@ impl DeckOutput {
             ring,
             shared,
             flushes_seen: 0,
+            song: 0,
             position: 0,
             fade_in_left: 0,
             sounds: false,
@@ -545,6 +551,21 @@ impl DeckOutput {
             && self.ring.is_empty()
     }
 
+    /// How many frames of the song are still to play, once the deck has read it to its end. That is about
+    /// 10 s before the end, and only then it is exact. `None` before that and while a seek runs.
+    pub fn frames_left(&self) -> Option<u64> {
+        // The ring goes last: all of the song is in it once `at_end` says so.
+        let is_known = self.shared.at_end.load(Ordering::Acquire);
+        self.frames_ready().filter(|_| is_known)
+    }
+
+    /// How many frames of the song the deck has read, so it has at least that many left. That is up to
+    /// about 10 s. `None` while a seek runs.
+    pub fn frames_ready(&self) -> Option<u64> {
+        let switches = self.shared.switching.load(Ordering::Acquire);
+        (!switches).then(|| self.ring.slots() as u64 / 2)
+    }
+
     /// The audio it has is from before a [`Deck::rewind_song`], so it mustn't play. Call `sync`
     /// instead of `read` until this is over.
     pub fn is_rewinding(&self) -> bool {
@@ -562,6 +583,12 @@ impl DeckOutput {
         self.shared.is_loading()
     }
 
+    /// The newest load, while it is on its way and the audio isn't of its song yet.
+    pub fn next_song(&self) -> Option<u64> {
+        let newest_load = self.shared.loads_started.load(Ordering::Acquire);
+        (self.is_loading() && newest_load != self.song).then_some(newest_load)
+    }
+
     /// A song has been loaded, and not taken out since. It stays after it has ended, and it is gone
     /// from the moment that [`Deck::unload`] is called.
     pub fn has_song(&self) -> bool {
@@ -572,6 +599,12 @@ impl DeckOutput {
     /// Goes up when the audio switches to a new load or position, or to none, and only then.
     pub fn switches(&self) -> u64 {
         self.flushes_seen
+    }
+
+    /// The id of the load whose song the audio is of, as [`Deck::load`] gave it. 0 before the first one
+    /// and after an unload.
+    pub fn song(&self) -> u64 {
+        self.song
     }
 
     fn flush_requested(&self) -> Option<u64> {
@@ -585,6 +618,7 @@ impl DeckOutput {
             chunk.commit_all();
         }
         self.flushes_seen = requested;
+        self.song = self.shared.flush_song.load(Ordering::Relaxed);
         self.position = self.shared.flush_position.load(Ordering::Relaxed);
         self.fade_in_left = 0;
         self.sounds = false;
@@ -920,6 +954,7 @@ impl DeckThread {
         if let Some(playing) = self.playing.take() {
             playing.leave(&self.shared);
         }
+        self.shared.flush_song.store(0, Ordering::Relaxed);
         self.switch_to(Vec::new(), Duration::ZERO, None);
         self.shared.ready.store(false, Ordering::Release);
     }
@@ -1006,6 +1041,7 @@ impl DeckThread {
         if let Some(old) = self.playing.replace(next) {
             old.leave(&self.shared);
         }
+        self.shared.flush_song.store(load_id, Ordering::Relaxed);
         if self.switch_to(first, Duration::ZERO, Some(deck_busy)) {
             self.shared.has_song.store(true, Ordering::Release);
             self.end_loads();
@@ -2086,6 +2122,25 @@ mod tests {
     }
 
     #[test]
+    fn the_frames_left_are_known_once_the_song_is_read_to_its_end_and_not_while_it_seeks() {
+        let (mut feed, mut output) = DeckFeed::new();
+        let mut block = [0.0; 2 * 256];
+        feed.push(&[0.5; 2 * 1_000]);
+        assert_eq!(output.read(&mut block), 256);
+        assert_eq!(output.frames_left(), None);
+        assert_eq!(output.frames_ready(), Some(744));
+
+        feed.end();
+        assert_eq!(output.frames_left(), Some(744));
+        assert_eq!(output.read(&mut block), 256);
+        assert_eq!(output.frames_left(), Some(488));
+
+        feed.shared.switching.store(true, Ordering::Release);
+        assert_eq!(output.frames_left(), None);
+        assert_eq!(output.frames_ready(), None);
+    }
+
+    #[test]
     fn a_song_that_runs_out_while_it_seeks_ramps_down_and_none_of_it_plays_after_that() {
         let (mut feed, mut output) = DeckFeed::new();
         let shared = Arc::clone(&feed.shared);
@@ -2245,6 +2300,40 @@ mod tests {
             assert!(output.has_song());
 
             deck.unload();
+        }
+    }
+
+    #[test]
+    fn the_audio_is_of_the_same_song_over_a_seek_and_a_load_that_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let song = fixture_copy(directory.path(), "wav.wav", "song.wav");
+        let (deck, mut output) = Deck::new(Arc::new(ReadGate::new())).unwrap();
+        assert_eq!(output.song(), 0);
+
+        let first = deck.load(&song);
+        next_event(&deck, &mut output);
+        assert_eq!(output.song(), first);
+
+        deck.seek(Duration::from_millis(500), SeekMode::Exact);
+        next_event(&deck, &mut output);
+        assert_ne!(output.position(), 0);
+        assert_eq!(output.song(), first);
+
+        deck.load(directory.path().join("missing.wav"));
+        next_event(&deck, &mut output);
+        assert_eq!(output.song(), first);
+
+        let again = deck.load(&song);
+        assert_eq!((output.song(), output.next_song()), (first, Some(again)));
+        next_event(&deck, &mut output);
+        assert_eq!(output.next_song(), None);
+        assert_eq!(output.song(), again);
+
+        deck.unload();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while output.song() != 0 {
+            output.sync();
+            assert!(Instant::now() < deadline, "the song stays");
         }
     }
 

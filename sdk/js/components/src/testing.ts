@@ -50,6 +50,8 @@ export interface FakeHostApi {
 	readonly toasts: readonly ModuleToast[];
 	/** What the window called itself last with `windowName`, and otherwise empty. */
 	readonly windowName: string;
+	/** What `engine.now()` gives: 0 until you set it. With `null` there is no engine, and it rejects. */
+	engineFrame: number | null;
 	/** Sets these fields of an instance, which is there from then on. */
 	setState<Name extends InterfaceName>(
 		instance: string,
@@ -106,6 +108,7 @@ export function fakeHostApi({
 	const commands: SentCommand[] = [];
 	const toasts: ModuleToast[] = [];
 	let windowName = '';
+	let engineFrame: number | null = 0;
 	const answers = new Map<string, (...payload: never[]) => unknown>();
 
 	for (const [name, value] of Object.entries(theme)) {
@@ -168,6 +171,13 @@ export function fakeHostApi({
 				return () => void subscriptions.delete(subscription);
 			}
 		},
+		engine: {
+			async now() {
+				if (engineFrame !== null) return engineFrame;
+				const error = new Error('unavailable');
+				throw Object.assign(error, { name: 'HostError', kind: 'unavailable' });
+			}
+		},
 		showToast(toast) {
 			toasts.push(toast);
 			return () => {
@@ -198,6 +208,12 @@ export function fakeHostApi({
 		toasts,
 		get windowName() {
 			return windowName;
+		},
+		get engineFrame() {
+			return engineFrame;
+		},
+		set engineFrame(frame) {
+			engineFrame = frame;
 		},
 		setState(instance, interfaceName: string, changes) {
 			const key = stateKey(instance, interfaceName);

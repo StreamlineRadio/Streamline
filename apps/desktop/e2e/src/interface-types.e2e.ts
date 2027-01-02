@@ -268,6 +268,13 @@ describe('the types of the interfaces of the app', () => {
 		await send('deck-1', DECK, 'play');
 		await send('deck-1', DECK, 'pause');
 		await send('deck-1', DECK, 'stop');
+		const plan = await send('deck-1', DECK, 'playAt', { frame: 0 });
+		await waitUntil('the planned start', async () => (await deck()).isPlaying === true);
+		await send('deck-1', DECK, 'cancelPlan', { plan });
+		await send('deck-1', DECK, 'stopAt', { frame: 0, fadeMs: 100 });
+		await waitUntil('an empty deck', async () => (await deck()).currentSong === null);
+		await send('deck-1', DECK, 'load', { song });
+		await waitUntil('the song', async () => (await deck()).isReady === true);
 		await send('deck-1', DECK, 'fadeOut', { durationMs: 100 });
 		await send('deck-1', DECK, 'eject');
 		await waitUntil('an empty deck', async () => (await deck()).currentSong === null);

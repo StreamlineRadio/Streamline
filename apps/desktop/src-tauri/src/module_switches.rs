@@ -728,6 +728,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_page_gets_the_frame_of_the_engine_or_hears_that_there_is_none() {
+        let fixture = Fixture::new();
+        let modules = Arc::new(Modules::new(Arc::clone(&fixture.host.store), []));
+        fixture.app.manage(Arc::clone(&modules));
+        let now = |window| invoke(window, "module_engine_now", json!({}));
+        assert_eq!(now(&fixture.window), json!({"kind": "unavailable"}));
+
+        modules.set_engine_clock(|| Some(1 << 53));
+
+        let pop_out = open(&fixture.app, &pop_out_label("jingles-1"));
+        for window in [&fixture.window, &pop_out] {
+            assert_eq!(now(window), json!(9_007_199_254_740_992_u64));
+        }
+    }
+
+    #[test]
     fn a_page_names_its_window_and_a_pop_out_only_its_own() {
         let fixture = Fixture::new();
         let package = fixture.folder.path().join("jingles.slplugin");

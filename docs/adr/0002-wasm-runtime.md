@@ -324,6 +324,15 @@ The name of a window is in host API 1.2 too (#1053), as `streamline:host/window-
 - The names of a version that is only tried are not written, and the ones from before are back when it doesn't start. When a module becomes a singleton or is none any more, its names are dropped: they are of one window or of all of them.
 - A name goes through the same rules as one that the user types. An instance has 10 at once and one more each second, because each one is written to the database. Of those that come quicker the last one of each window waits, or the title could stay on one that is over, such as that of a device. `set-first-free` is refused instead, because its answer is the name that the window has.
 
+The count of the audio engine is in host API 1.2 too (#211), as `streamline:host/engine`. With it a module plans that a deck plays or stops in an exact frame, with `play-at` and `stop-at` of `streamline:deck@1`.
+
+- A plan has a frame of the engine and not a time. Every other clock runs a little faster or slower, and a song that follows another has to start in the frame after its last one.
+- The frame is a `u64` in WIT. A page gets a `number`, because JSON has no other one. That is exact up to 2^53 frames, which is 5,900 years.
+- A planned start is for the deck, and a planned stop is for the song that it was planned on. The user can put another song in the deck before the frame comes, and an old stop must not cut that one off.
+- The plans are commands of the deck and not of the engine. So they need the same `control` in the manifest as `play`, and the deck can refuse a plan when it has no song.
+- The scheduler has 64 places. A module gets 16 of them, so one that goes wrong leaves room for others.
+- When the engine has stopped, `now` gives an error and not the last frame. A plan on that frame would never run.
+
 Background work is in host API 1.2 too (#952), as `streamline:host/background`. It runs in a second copy of the module, and ADR 0011 says why.
 
 - The copy is one more store, made from the `InstancePre` that the instance was made from, so nothing is compiled again. It has a task of its own on the thread of the modules. `background::start` gives the host two numbers of functions and a value, and the host only passes them on to `run` in the copy. So another SDK can give them a meaning of its own.

@@ -30,7 +30,7 @@ export type MountSettings = (
 export type MountDialog = (element: HTMLElement, hostApi: DialogHostApi) => void | Promise<void>;
 
 /** What a module can do from each of its pages. */
-type EveryHostApi = Pick<HostApi, 'instanceId' | 'language' | 'text' | 'rpc' | 'state'>;
+type EveryHostApi = Pick<HostApi, 'instanceId' | 'language' | 'text' | 'rpc' | 'state' | 'engine'>;
 
 /** What a module can do from its page in a dialog that it opened. */
 export interface DialogHostApi extends EveryHostApi {
@@ -115,6 +115,23 @@ export interface HostApi {
 			interfaces: readonly KnownName<Name>[],
 			listener: (message: StateMessage<Name>) => void
 		): () => void;
+	};
+	/**
+	 * The audio engine. Every sound of Streamline goes through it, one frame after the other, and it counts
+	 * them: 48,000 a second, by the clock of the sound device. That of the system runs a little faster or
+	 * slower, so count in frames and not in time for what has to fit exactly.
+	 */
+	readonly engine: {
+		/**
+		 * The first frame that the engine hasn't rendered yet, for a plan such as `playAt` of a deck. The
+		 * count starts at 0 when Streamline starts, so don't keep it for the next time. It only goes up,
+		 * goes on with another device, and is always a whole number.
+		 *
+		 * The engine is further by the time that you plan something with it. Plan 200 ms ahead at least, or
+		 * your plan can be late. Rejects with the kind `unavailable` when Streamline runs without an audio
+		 * engine, or is closing.
+		 */
+		now(): Promise<number>;
 	};
 	/**
 	 * The name of this window: the part of its title that comes after the `title` in the manifest, such

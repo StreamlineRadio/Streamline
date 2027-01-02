@@ -23,6 +23,7 @@ mod compiler;
 mod connections;
 mod description;
 mod discovery;
+mod engine;
 mod file_calls;
 mod file_streams;
 mod files;

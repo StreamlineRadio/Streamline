@@ -16,7 +16,8 @@ const { commands, FakeChannel } = vi.hoisted(() => ({
 		moduleSubscribe: vi.fn(),
 		moduleAck: vi.fn(),
 		moduleUnsubscribe: vi.fn(),
-		moduleNameWindow: vi.fn()
+		moduleNameWindow: vi.fn(),
+		moduleEngineNow: vi.fn()
 	},
 	FakeChannel: class {
 		onmessage: (payload: unknown) => void = () => {};
@@ -1119,6 +1120,57 @@ describe('ModuleConnection', () => {
 				['window-1', { text: 'Old' }],
 				['window-1', { text: 'New' }]
 			]);
+		});
+	});
+
+	describe('the frame of the engine', () => {
+		const reads = (...ids: number[]) => ids.map((id): PageRequest => ({ id, kind: 'engineNow' }));
+
+		it('comes from the host each time, or the reason why there is none', async () => {
+			commands.moduleEngineNow
+				.mockResolvedValueOnce(256)
+				.mockRejectedValueOnce({ kind: 'unavailable' });
+
+			await page.sends(...reads(1, 2));
+
+			expect(page.about(1)).toEqual([{ kind: 'answered', id: 1, value: 256 }]);
+			expect(page.about(2)).toEqual([{ kind: 'refused', id: 2, error: { kind: 'unavailable' } }]);
+		});
+
+		it('is for the page of a dialog and of the settings as well', async () => {
+			commands.moduleEngineNow.mockResolvedValue(256);
+			const settings = { values: {}, save: vi.fn(), setUnsaved: vi.fn(), close: vi.fn() };
+			const dialog = { value: 1, answer: vi.fn(), setUnsaved: vi.fn(), close: vi.fn() };
+			for (const place of [{ settings }, { dialog }]) {
+				const inDialog = new Page(place as unknown as ConstructorParameters<typeof Page>[0]);
+
+				await inDialog.sends(...reads(1));
+
+				expect(inDialog.about(1)).toEqual([{ kind: 'answered', id: 1, value: 256 }]);
+				inDialog.connection.close();
+			}
+		});
+
+		it('is asked for 16 times at once, and then the page is busy', async () => {
+			commands.moduleEngineNow.mockReturnValue(new Promise(() => {}));
+
+			await page.sends(...reads(...Array.from({ length: 17 }, (_, id) => id)));
+
+			expect(page.about(15)).toEqual([]);
+			expect(page.about(16)).toEqual([{ kind: 'refused', id: 16, error: { kind: 'busy' } }]);
+		});
+
+		it('is refused when the answer got lost, and the next one comes', async () => {
+			commands.moduleEngineNow
+				.mockReturnValueOnce(new Promise(() => {}))
+				.mockResolvedValueOnce(512);
+			await page.sends(...reads(1, 2));
+
+			page.storeConnectsAgain();
+			await settled();
+
+			expect(page.about(1)).toMatchObject([{ kind: 'refused', error: { kind: 'failed' } }]);
+			expect(page.about(2)).toEqual([{ kind: 'answered', id: 2, value: 512 }]);
 		});
 	});
 

@@ -54,6 +54,7 @@ const MOST_TOASTS = 20;
 const LONGEST_TOAST = 1000;
 const MOST_SETTING_SAVES = 16;
 const MOST_NAMES = 16;
+const MOST_ENGINE_READS = 16;
 /** How long a command can still get its answer after answers may have got lost. */
 const LATE_ANSWER_MS = 5000;
 
@@ -104,6 +105,11 @@ export class ModuleConnection {
 		() => '',
 		({ name }) => commands.moduleNameWindow(this.#host.windowId, name)
 	);
+	readonly #engineReads = new RequestQueue<RequestOf<'engineNow'>>(
+		MOST_ENGINE_READS,
+		() => '',
+		() => commands.moduleEngineNow()
+	);
 
 	constructor(host: ModuleHost) {
 		this.#host = host;
@@ -134,6 +140,7 @@ export class ModuleConnection {
 			queue.refuseSent(LATE_ANSWER_MS);
 		}
 		this.#covers.refuseSent(0);
+		this.#engineReads.refuseSent(0);
 		this.#ending.clear();
 		for (const subscription of this.#subscriptions.values()) subscription.startOver();
 	}
@@ -183,6 +190,7 @@ export class ModuleConnection {
 		this.#commands.takeWaiting();
 		this.#covers.takeWaiting();
 		this.#names.takeWaiting();
+		this.#engineReads.takeWaiting();
 		(this.#host.settings ?? this.#host.dialog)?.setUnsaved(false);
 		this.#dialogs?.end();
 		this.#songDrags?.end();
@@ -201,6 +209,8 @@ export class ModuleConnection {
 				return this.#subscriptions.get(request.id)?.acknowledge();
 			case 'unsubscribe':
 				return this.#unsubscribe(request.id);
+			case 'engineNow':
+				return this.#engineReads.add(request, tell);
 		}
 		const host = this.#host;
 		if (host.settings) this.#takeInSettings(request, host.settings, tell);

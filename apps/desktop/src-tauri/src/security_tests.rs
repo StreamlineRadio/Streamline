@@ -114,6 +114,7 @@ fn a_pop_out_calls_only_the_commands_of_the_module_host() {
         "module_drag_input",
         "module_load_again",
         "module_name_window",
+        "module_engine_now",
         "module_opening",
         "store_ack",
         "store_subscribe",

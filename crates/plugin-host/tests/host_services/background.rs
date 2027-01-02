@@ -49,7 +49,7 @@ impl Rig {
     }
 
     /// The answer of work that does one thing.
-    fn answer_of_work(&self, what: &str, text: &str) -> String {
+    pub fn answer_of_work(&self, what: &str, text: &str) -> String {
         let id = self.work(what, text);
         let heard = self.heard(2);
         let sent = heard[0].strip_prefix(&format!("{id} sent "));

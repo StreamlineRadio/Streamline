@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use exports::streamline::host::subscriber;
 use exports::test::remote::commands;
 use streamline::deck::client;
+use streamline::host::engine;
 use streamline::host::state::{self, Entry, Message, Source};
 use streamline::host::types::CallError;
 
@@ -64,6 +65,22 @@ impl commands::Guest for Module {
 
     fn fade_out(deck: String, duration_ms: u32) -> Result<(), CallError> {
         client::fade_out(&deck, duration_ms)
+    }
+
+    fn play_at(deck: String, frame: u64) -> Result<u64, CallError> {
+        client::play_at(&deck, frame)
+    }
+
+    fn stop_at(deck: String, frame: u64, fade_ms: u32) -> Result<u64, CallError> {
+        client::stop_at(&deck, frame, fade_ms)
+    }
+
+    fn cancel_plan(deck: String, plan: u64) -> Result<bool, CallError> {
+        client::cancel_plan(&deck, plan)
+    }
+
+    fn now() -> Result<u64, CallError> {
+        engine::now().map_err(|error| CallError::Failed(format!("{error:?}")))
     }
 
     fn follow(interfaces: Vec<String>) -> Result<(), CallError> {

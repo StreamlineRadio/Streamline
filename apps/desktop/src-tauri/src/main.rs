@@ -29,6 +29,7 @@ mod output_commands;
 #[cfg(target_os = "linux")]
 mod page_start;
 mod page_watch;
+mod plans;
 mod plugin_crashes;
 mod plugin_discovery;
 mod plugin_folder;
@@ -101,6 +102,7 @@ use crate::decks::Decks;
 use crate::encoder_configs::EncoderConfigs;
 use crate::file_drop::DroppedFiles;
 use crate::module_switches::ModuleSwitches;
+use crate::plans::Plans;
 use crate::plugin_discovery::PluginDiscovery;
 use crate::plugin_folder::PluginFolder;
 use crate::plugin_installs::PluginInstalls;
@@ -294,12 +296,17 @@ fn main() {
             runtime.handle(),
         );
     }
+    if let Some(audio_engine) = &audio_engine {
+        let scheduler = audio_engine.scheduler();
+        modules.set_engine_clock(move || scheduler.next_frame());
+    }
     let decks = audio_engine.as_ref().map(|audio_engine| {
         let shared = Arc::new(DeckShared {
             store: Arc::clone(&store),
             toasts: Arc::clone(&toasts),
             library: Mutex::new(streamline_db::open(&paths.db()).expect("the database opens")),
             cache_dir: paths.cache(),
+            plans: Plans::new(audio_engine.scheduler()),
         });
         start_decks(
             &lifecycle,
@@ -313,7 +320,8 @@ fn main() {
         )
     });
     if let Some(decks) = &decks {
-        deck_interface::provide(&modules, Arc::clone(decks));
+        let decks = Arc::clone(decks);
+        deck_interface::provide(&modules, move |deck_id| decks.deck(deck_id));
     }
     let library_desk = library_interface::provide(
         &modules,

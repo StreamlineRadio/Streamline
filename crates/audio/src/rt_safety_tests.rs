@@ -253,7 +253,7 @@ fn planned_events_do_not_allocate_also_when_the_queue_is_full_and_a_new_graph_ta
                     let fade = Duration::from_millis(event % 2);
                     last = Some(match event % 3 {
                         0 => scheduler.play_at(&player, frame),
-                        1 => scheduler.stop_at(&player, frame, fade),
+                        1 => scheduler.stop_at(&player, Some(1), frame, fade),
                         _ => scheduler.ramp_at(&crossfader, frame, 1.0 - event as f32 / 32.0, fade),
                     });
                 }
@@ -274,6 +274,23 @@ fn planned_events_do_not_allocate_also_when_the_queue_is_full_and_a_new_graph_ta
     );
     assert!(xruns.late_events() > 0);
     assert!(player.faded() > 0);
+
+    // Starts that wait for their song.
+    deck.hold_loads(true);
+    deck.load(ramp_song(directory.path(), 4_000));
+    let allocations = allocations_in(|| {
+        for _ in 0..QUEUE_CAPACITY {
+            scheduler.play_at(&player, 0).unwrap();
+        }
+        for _ in 0..3 {
+            timeline.render(&mut current);
+        }
+        assert!(scheduler.play_at(&player, 0).is_err());
+        player.stop();
+        timeline.render(&mut current);
+        scheduler.play_at(&player, 0).unwrap();
+    });
+    assert_eq!(allocations, 0);
 }
 
 #[test]
@@ -1135,7 +1152,7 @@ fn no_real_time_thread_allocates_or_frees_while_everything_changes_during_playba
         let next_frame = scheduler.next_frame();
         for (frame, fade) in [(next_frame + 300, 5), (next_frame + 700, 0)] {
             let fade = Duration::from_millis(fade);
-            scheduler.stop_at(player, frame, fade).unwrap();
+            scheduler.stop_at(player, Some(1), frame, fade).unwrap();
             scheduler.play_at(player, frame + 200).unwrap();
         }
         let cancelled = scheduler.play_at(player, next_frame + 1_000).unwrap();

@@ -166,6 +166,18 @@ A later version of the host API can have more kinds, also within the same major 
 
 The next messages wait until your listener returns. A listener that takes long only slows down its own subscription. When it throws, the error goes to the console and the rest goes on. A subscription that is refused, for example because the manifest doesn't require the interface, says so in the console.
 
+## The frame of the audio engine
+
+```js
+const frame = await hostApi.engine.now();
+```
+
+Every sound goes through the audio engine, and it counts the frames: 48,000 a second. `engine.now()` gives the first one that it hasn't made yet. With that you can have a deck play or stop in exactly the frame that you say. [Planning on a frame](./interfaces.md#planning-on-a-frame) tells how.
+
+It is a whole number that only goes up, and it stays exact for thousands of years. It starts at 0 with Streamline, so don't save it for the next time. When Streamline runs without an audio engine, or is closing, it rejects with a `HostError` of the kind `unavailable`.
+
+The answer is a few milliseconds old when you get it. To show where a song is, use the `position` in the state of its deck.
+
 ## The name of your window
 
 The title of a window has [two parts](./manifest.md#the-title-of-a-window), such as "Player: Headphones". The first one is in the manifest. Your page can give the second one:
@@ -410,7 +422,7 @@ It is a page like the one in your window, in a frame of its own with the same li
 
 There is no Save button. Save a value as soon as it is right, like the form does. While something isn't saved, Streamline asks the user before it closes the dialog. The user can then close it anyway, and what wasn't saved is lost. "Make this the default" and "Use for all windows" don't go on either, and your part gets the focus.
 
-`hostApi` also has `instanceId`, `language`, `text`, `rpc` and `state` here, as in your window. It has no messages, covers, songs or meters. Say what is wrong in the page itself.
+`hostApi` also has `instanceId`, `language`, `text`, `rpc`, `state` and `engine` here, as in your window. It has no messages, covers, songs or meters. Say what is wrong in the page itself.
 
 Keep in mind:
 
@@ -428,6 +440,7 @@ These count per window. A page in a dialog has its own.
 | ------------------------------------ | -------------------- | ----------------------------------------------------------------- |
 | Commands without an answer           | 16                   | `busy`                                                            |
 | Covers without an answer             | 200                  | `busy`                                                            |
+| `engine.now` without an answer       | 16                   | `busy`                                                            |
 | Settings that wait to be saved       | 16                   | `busy`                                                            |
 | Subscriptions                        | 16                   | The new one is refused, with `busy` in the console                |
 | Meters                               | 32                   | The new one is refused, with `busy` in the console                |

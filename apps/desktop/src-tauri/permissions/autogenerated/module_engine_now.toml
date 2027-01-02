@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-module-engine-now"
+description = "Enables the module_engine_now command without any pre-configured scope."
+commands.allow = ["module_engine_now"]
+
+[[permission]]
+identifier = "deny-module-engine-now"
+description = "Denies the module_engine_now command without any pre-configured scope."
+commands.deny = ["module_engine_now"]

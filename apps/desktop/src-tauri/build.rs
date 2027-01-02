@@ -72,6 +72,7 @@ const APP_COMMANDS: &[&str] = &[
     "module_set_hidden",
     "module_load_again",
     "module_name_window",
+    "module_engine_now",
     "module_message_close",
     "module_opening",
     "open_url",

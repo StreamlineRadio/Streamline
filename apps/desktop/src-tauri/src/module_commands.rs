@@ -1,21 +1,21 @@
 //! The commands of the modules. `module_rpc` is the way from the UI of a module to its logic, and to
 //! that of others: `hostApi.rpc`. `module_subscribe` is the way back: `hostApi.state.subscribe`. The
-//! others turn modules on and off, load one again that stopped, name its window, tell which one opens its
-//! page, and close the messages of those without a window.
+//! others turn modules on and off, load one again that stopped, name its window, give the count of the audio
+//! engine, tell which one opens its page, and close the messages of those without a window.
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use specta::Type;
-use specta_typescript::Unknown;
+use specta_typescript::{Number, Unknown};
 use streamline_core::store::StoreUpdate;
 use streamline_plugin_api::interfaces;
 use streamline_plugin_host::{
     CommandError, ModuleLifecycle, Modules, NameError, NewWindowName, SwitchError,
 };
 use tauri::ipc::Channel;
-use tauri::{Manager, Runtime, Webview};
+use tauri::{Manager, Runtime, State, Webview};
 use tokio::sync::oneshot;
 
 use crate::last_press::{self, LastPress};
@@ -246,6 +246,21 @@ pub async fn module_name_window<R: Runtime>(
         Err(NameError::Busy) => Err(CommandError::Busy),
         Err(NameError::NoWindow | NameError::NotRunning) => Err(CommandError::Unavailable),
     }
+}
+
+/// A frame of the audio engine. A webview has it exactly: a number there is exact up to 2^53, which the
+/// engine reaches after 5,900 years.
+#[derive(Debug, Serialize, Type)]
+#[serde(transparent)]
+pub struct EngineFrame(#[specta(type = Number)] u64);
+
+/// The frame that the audio engine renders next, for `hostApi.engine.now`.
+#[tauri::command]
+pub async fn module_engine_now(
+    modules: State<'_, Arc<Modules>>,
+) -> Result<EngineFrame, CommandError> {
+    let now = modules.engine_now().ok_or(CommandError::Unavailable)?;
+    Ok(EngineFrame(now))
 }
 
 /// The page tells which of its windows opens the page of its module, before it does, and `None` when

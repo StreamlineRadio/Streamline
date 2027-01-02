@@ -46,6 +46,8 @@
 	} = $props();
 
 	const SLOW_AFTER_MS = 10_000;
+	/** A page says that it is there while it loads, but the frame can have loaded before that arrives. */
+	const SAYS_IT_IS_THERE_WITHIN_MS = 1000;
 
 	const meterCanvas = getMeterCanvas();
 	const inDialog = $derived(settings ?? dialog);
@@ -59,6 +61,7 @@
 	let endTurn = () => {};
 	let isSlow = $state(false);
 	let pageOpened = false;
+	let missingTimer: ReturnType<typeof setTimeout> | undefined;
 	let connection: ModuleConnection | undefined;
 	let pointerIsDown = $state(false);
 	/** The user pressed elsewhere since, and the browser left the focus here, as on a title bar. */
@@ -83,6 +86,7 @@
 		endTurn = openInTurn(windowId, () => (mayOpen = true));
 		return () => {
 			mayOpen = false;
+			clearTimeout(missingTimer);
 			endTurn();
 			connection?.close();
 		};
@@ -135,6 +139,7 @@
 			connection?.close();
 		} else if (data.event === 'opened') {
 			pageOpened = true;
+			clearTimeout(missingTimer);
 			progress = 'loading';
 			if (ports[0]) connection?.open(ports[0]);
 		} else if (data.event === 'used' || data.event === 'focused') {
@@ -165,7 +170,9 @@
 
 	/** A frame does not tell an error from a page, but only the page of a module says it is there. */
 	function onLoad() {
-		if (!pageOpened) progress = 'failed';
+		clearTimeout(missingTimer);
+		if (pageOpened) return;
+		missingTimer = setTimeout(() => (progress = 'failed'), SAYS_IT_IS_THERE_WITHIN_MS);
 	}
 </script>
 

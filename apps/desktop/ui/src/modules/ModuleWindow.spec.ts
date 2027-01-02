@@ -203,7 +203,10 @@ describe('ModuleWindow', () => {
 			await says('loaded');
 
 			await runsAgain(becomes);
+			vi.useFakeTimers();
 			await fireEvent.load(frame() as HTMLElement);
+			await vi.advanceTimersByTimeAsync(1000);
+			vi.useRealTimers();
 
 			expect(screen.getByRole('status')).toHaveTextContent("This module can't be loaded.");
 		});

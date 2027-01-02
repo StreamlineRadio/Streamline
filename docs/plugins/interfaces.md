@@ -28,17 +28,22 @@ Plays one song at a time.
 
 ### Commands
 
-| Command               | What it does                                                                                                                                                                                             |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `load(song)`          | Loads a song of the library by its id, and gives the `loadId`. The song waits at its start. A song that is already in the deck stays until the new one is ready, and stays for good when the load fails. |
-| `loadIfIdle(song)`    | The same, but only when the deck is empty and nothing is on its way to it. Otherwise it gives nothing, and does nothing.                                                                                 |
-| `play()`              | Plays the song from where it is. A song that is still loading plays once it is ready.                                                                                                                    |
-| `pause()`             | Stops where the song is.                                                                                                                                                                                 |
-| `stop()`              | Stops and goes back to the start, also during a fade-out. The song stays in the deck.                                                                                                                    |
-| `eject()`             | Takes the song out at once, also one that plays or is still loading.                                                                                                                                     |
-| `seek(seconds)`       | Goes to this many seconds into the song. At the end or past it, a song that plays ends, and a paused one ends at the next `play`.                                                                        |
-| `setVolume(volume)`   | Sets the linear gain. 1 is 0 dB, and the most is 1.4125, which is +3 dB.                                                                                                                                 |
-| `fadeOut(durationMs)` | Fades a playing song to silence in 1 to 60000 ms, and then takes it out.                                                                                                                                 |
+| Command                 | What it does                                                                                                                                                                                             |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `load(song)`            | Loads a song of the library by its id, and gives the `loadId`. The song waits at its start. A song that is already in the deck stays until the new one is ready, and stays for good when the load fails. |
+| `loadIfIdle(song)`      | The same, but only when the deck is empty and nothing is on its way to it. Otherwise it gives nothing, and does nothing.                                                                                 |
+| `play()`                | Plays the song from where it is. A song that is still loading plays once it is ready.                                                                                                                    |
+| `pause()`               | Stops where the song is.                                                                                                                                                                                 |
+| `stop()`                | Stops and goes back to the start, also during a fade-out. The song stays in the deck.                                                                                                                    |
+| `eject()`               | Takes the song out at once, also one that plays or is still loading.                                                                                                                                     |
+| `seek(seconds)`         | Goes to this many seconds into the song. At the end or past it, a song that plays ends, and a paused one ends at the next `play`.                                                                        |
+| `setVolume(volume)`     | Sets the linear gain. 1 is 0 dB, and the most is 1.4125, which is +3 dB.                                                                                                                                 |
+| `fadeOut(durationMs)`   | Fades a playing song to silence in 1 to 60000 ms, and then takes it out.                                                                                                                                 |
+| `playAt(frame)`         | Plans that the song plays from exactly this frame of the audio engine on, and gives the id of the plan.                                                                                                  |
+| `stopAt(frame, fadeMs)` | Plans that the song fades to silence in 0 to 60000 ms from exactly this frame on, and is then taken out. Gives the id of the plan.                                                                       |
+| `cancelPlan(plan)`      | Takes one of your plans back. It gives `true` when the plan will never run, and `false` when its frame has come or you have no such plan on this deck.                                                   |
+
+The last three are in [Planning on a frame](#planning-on-a-frame).
 
 To load a song and play it, send `load` and then `play`. If the load fails, that `play` starts the song that was in the deck before. To play only your own song, wait until `loadId` in the state is the one that `load` gave you, and send `play` then.
 
@@ -48,13 +53,45 @@ A command can fail with one of the errors of `call-error`. `failed` comes with o
 
 - `playing`: `load` and `loadIfIdle` don't replace a song that plays.
 - `unknownSong`: the library doesn't have this song.
+- `noSong`: `playAt` and `stopAt` need a song in the deck, or one that is on its way to it.
+- `tooFarAhead`: the frame of a plan is more than 24 hours away.
 - `internal`: the app couldn't look up the song. The log of the app has the cause.
 
 More reasons can come, so ignore one that you don't know: the command failed, and that is all you can tell. An argument that is out of range has no fixed reason yet. The text says which one it is, and is for a person to read.
 
-`busy` means that your plugin has 16 loads on their way, or that all plugins together have 64. The loads of the user don't count. A load is on its way until its song is ready, it failed or it was ejected. One that a newer load replaced counts until the newer one is done.
+`busy` means that your plugin has 16 loads on their way, or that all plugins together have 64. The loads of the user don't count. A load is on its way until its song is ready, it failed or it was ejected. One that a newer load replaced counts until the newer one is done. For `playAt` and `stopAt` it means that your plugin has 16 plans, or that all plugins together have 64.
 
-When your plugin stops, is turned off or crashes, its loads that the app didn't look up yet are dropped.
+When your plugin stops, is turned off or crashes, its loads that the app didn't look up yet are dropped, and its plans are taken back.
+
+### Planning on a frame
+
+`play` starts a song a few milliseconds after you send it. That is too rough when one song has to follow another without a gap. For that you plan: you say in which frame of the audio engine it has to happen, and the engine does it in exactly that one.
+
+The engine makes the sound in frames, 48,000 a second, and it counts them. `engine.now()` of `hostApi` and `engine::now()` in Rust give the first frame that it hasn't made yet. So this starts a song in 2 seconds:
+
+```js
+const frame = (await hostApi.engine.now()) + 2 * 48_000;
+const plan = await hostApi.rpc('deck-1', 'streamline:deck@1', 'playAt', { frame });
+```
+
+`endsAt` in the state of a deck is the first frame without its song. Give that one to `playAt` of another deck, and its song follows without a gap. With `endsAt - 3 * 48_000` the two play together for the last 3 seconds. To fade the old one out in that time, send it a `stopAt` with the same frame and a `fadeMs` of 3000.
+
+`endsAt` is there from about 10 seconds before the end, and during a fade-out. It is `null` before that, and while the song doesn't play. It changes when the user seeks or fades the song out, and when the file is read too slowly. So when it changes, cancel your plan and make a new one. When it gets `null` the song has stopped, so cancel your plan then too.
+
+Load the next song early, and wait until `isReady` of its deck is `true`.
+
+- A frame that is over is late. The song then plays from the next block of 256 frames on, and the app counts a late event. Plan 200 ms ahead from a page and 100 ms from Rust, and the command is there in time.
+- When the song is still loading in its frame, it plays once it is ready. That counts as late too. `cancelPlan` gives `false` by then, but `pause` still keeps it from playing.
+- A plan is for the deck and not for the song. It plays what the deck has in that frame, also when the user loaded another song in the meantime. When the deck is empty by then, nothing plays.
+- When something starts the song before its frame, such as the user or `play`, the planned starts of that deck are taken back. They stay over `pause`, `stop` and `eject`.
+- When a planned start comes during a fade-out, the fade-out is taken back and the song plays on.
+- Without a fade, `stopAt` cuts the song off right before its frame. It does nothing when the song doesn't play in that frame. After it the deck is empty and you get `ended`, as with `fadeOut`.
+- Another plugin can't cancel your plans. When your plugin stops, crashes or is turned off, its plans are taken back and those of others stay.
+- The count goes on when the user picks another sound device. It starts again at 0 with the app, so don't save a frame or the id of a plan for the next time.
+
+Count in frames and not in seconds. The engine runs by the clock of the sound device, and that one is a little faster or slower than the clock of the computer.
+
+A frame is a `u64` in Rust and in WIT. In JavaScript it is a `number`, which is exact up to 2^53. The engine gets there after 5,900 years.
 
 ### State
 
@@ -68,6 +105,7 @@ When your plugin stops, is turned off or crashes, its loads that the app didn't 
 | `volume`           | number           | The linear gain, from 0 to 1.4125.                                                                                         |
 | `acceptsFromQueue` | boolean          | A queue fills this deck. The app has no queue yet, so it is always `false`.                                                |
 | `lastStartedAt`    | number or `null` | When the deck last started to play, in milliseconds since 1970.                                                            |
+| `endsAt`           | number or `null` | The first frame of the engine without the song, when it plays on. See [planning](#planning-on-a-frame).                    |
 | `loadId`           | number or `null` | The load that brought the song that is in the deck.                                                                        |
 | `loadingFile`      | string or `null` | The name of the file that is loading now.                                                                                  |
 | `meter`            | string           | For the app itself.                                                                                                        |

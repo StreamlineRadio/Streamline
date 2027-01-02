@@ -246,6 +246,30 @@ You choose the id. `timers::once` rings once and `timers::cancel` stops one. Set
 - A timer never interrupts your code. When it should have rung several times while the instance was busy, it rings once.
 - Timers stop with the instance.
 
+## The audio engine
+
+`engine::now()` gives the first frame that the audio engine hasn't made yet. It makes 48,000 a second. With that you can have a deck play or stop in exactly the frame that you say:
+
+```rust
+let frame = engine::now()? + 2 * engine::FRAMES_PER_SECOND;
+let plan = deck::play_at(deck_id, frame)?;
+```
+
+To have the next song follow without a gap, plan it in the frame that the one before it is over at:
+
+```rust
+if let Some(ends_at) = self.decks.all()?.get(playing).and_then(|deck| deck.ends_at) {
+    self.plan = Some(deck::play_at(next, ends_at)?);
+}
+```
+
+When `ends_at` changes, take that plan back with `deck::cancel_plan` and make a new one. [Planning on a frame](./interfaces.md#planning-on-a-frame) has the rest, such as what a late plan does and how many you can have.
+
+- A frame is a `u64`. It starts at 0 with Streamline and only goes up, so don't save it for the next time.
+- Don't use a timer or `std::time` for what has to fit exactly. They follow the clock of the computer, and the engine that of the sound device.
+- [Background work](#background-work) can call `engine::now()` too.
+- It fails with `EngineError::Unavailable` when Streamline runs without an audio engine, or is closing. There is no other engine until Streamline starts again.
+
 ## Files and connections
 
 `std::fs` and `std::net` work as in every other program. Your logic can open, change and delete what the user can:
@@ -591,7 +615,7 @@ In a WIT file, always write `streamline:host/types@1.0.0`. The package keeps tha
 
 When you update the SDK, your code can need a small change: a record that you fill in for a command, such as `ListQuery`, can have a new optional field then.
 
-The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files, connections, `folders`, `http`, `background` and `window_name` are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
+The log, the settings, the languages, the timers and the messages are new in host API 1.1. Files, connections, `folders`, `http`, `background`, `window_name` and `engine` are new in 1.2, and so are 128 MiB of memory and 10 seconds for a call. This SDK needs 1.2 itself, so a plugin that uses it has `hostApi = "^1.2.0"`. Without that an older Streamline still tries to load it, and fails.
 
 ## What there isn't
 
